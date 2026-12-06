@@ -4,7 +4,7 @@ We are trying to reproduce [Neptune](https://arxiv.org/abs/2510.08726v2) on [Bur
 
 ## Documentation
 
-- [Theory, Repair & Auxiliary Statistics](docs/theory.md)
+- [Theory: break and repair](docs/theory.md)
 - [Architecture, Compiler Pipeline & NeptuneCAS](docs/implementation.md)
 - [Correctness & Evaluation](docs/evaluation.md)
 - [MiniMax H3 & Benchmarks](https://github.com/mininfer/minimax-h3)
