@@ -1,0 +1,52 @@
+[package]
+name = "mini-neptune"
+version = "0.1.0"
+edition = "2024"
+autotests = false
+license = "MIT"
+description = "A Burn fuser for algebraic reduction rewrites"
+
+[workspace]
+members = ["crates/neptune-cas", "tests/macros"]
+resolver = "3"
+
+[[test]]
+name = "matrix"
+path = "tests/mod.rs"
+
+[features]
+default = ["metal"]
+metal = ["cubecl/metal"]
+
+[dependencies]
+burn-backend = { git = "https://github.com/tracel-ai/burn", rev = "3076eeb6556eaf2e89f95532a3f28b8bd4239f77", default-features = false }
+cubek-reduce = { git = "https://github.com/tracel-ai/cubek", rev = "86970ffcbbb04591d2b609785845554280115915", default-features = false }
+neptune-cas = { path = "crates/neptune-cas" }
+burn-cubecl = { git = "https://github.com/tracel-ai/burn", rev = "3076eeb6556eaf2e89f95532a3f28b8bd4239f77", default-features = false, features = ["std", "fusion", "persistence"] }
+burn-fusion = { git = "https://github.com/tracel-ai/burn", rev = "3076eeb6556eaf2e89f95532a3f28b8bd4239f77", default-features = false, features = ["std"] }
+burn-ir = { git = "https://github.com/tracel-ai/burn", rev = "3076eeb6556eaf2e89f95532a3f28b8bd4239f77", default-features = false }
+burn-std = { git = "https://github.com/tracel-ai/burn", rev = "3076eeb6556eaf2e89f95532a3f28b8bd4239f77", default-features = false, features = ["std"] }
+cubecl = { git = "https://github.com/mininfer/cubecl.git", rev = "60dde51292cd250f71fb85578c7fcb2d5385dc7c", default-features = false, features = ["std", "persistence"] }
+cubecl-ir = { git = "https://github.com/mininfer/cubecl.git", rev = "60dde51292cd250f71fb85578c7fcb2d5385dc7c", default-features = false }
+pliron = { version = "=0.20.0", default-features = false }
+pliron-linalg = "=0.1.0"
+pliron-tensor = "=0.1.0"
+rustc-hash = "2"
+
+[dev-dependencies]
+mini-neptune-test-macros = { path = "tests/macros" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+burn = { git = "https://github.com/tracel-ai/burn", rev = "3076eeb6556eaf2e89f95532a3f28b8bd4239f77", default-features = false, features = ["std", "fusion"] }
+burn-dispatch = { git = "https://github.com/tracel-ai/burn", rev = "3076eeb6556eaf2e89f95532a3f28b8bd4239f77", default-features = false, features = ["std", "wgpu", "fusion"] }
+
+[profile.dev]
+debug = 0
+
+# Burn and CubeK import CubeCL crates independently. Redirect them to one source.
+[patch."https://github.com/tracel-ai/cubecl"]
+cubecl = { git = "https://github.com/mininfer/cubecl.git", rev = "60dde51292cd250f71fb85578c7fcb2d5385dc7c" }
+cubecl-common = { git = "https://github.com/mininfer/cubecl.git", rev = "60dde51292cd250f71fb85578c7fcb2d5385dc7c" }
+cubecl-environment = { git = "https://github.com/mininfer/cubecl.git", rev = "60dde51292cd250f71fb85578c7fcb2d5385dc7c" }
+cubecl-ir = { git = "https://github.com/mininfer/cubecl.git", rev = "60dde51292cd250f71fb85578c7fcb2d5385dc7c" }
+cubecl-zspace = { git = "https://github.com/mininfer/cubecl.git", rev = "60dde51292cd250f71fb85578c7fcb2d5385dc7c" }

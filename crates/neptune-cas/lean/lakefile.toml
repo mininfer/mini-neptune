@@ -1,0 +1,11 @@
+name = "neptune_cas"
+version = "0.1.0"
+defaultTargets = ["NeptuneCAS", "NeptuneCASTests"]
+
+[[lean_lib]]
+name = "NeptuneCAS"
+globs = ["NeptuneCAS", "Define.+", "Solver.+", "Verification.+", "Runtime.+"]
+
+[[lean_lib]]
+name = "NeptuneCASTests"
+globs = ["Tests.+"]

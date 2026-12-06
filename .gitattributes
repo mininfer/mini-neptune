@@ -1,0 +1,2 @@
+# Preserve the native IR printer output verbatim, including its line-end spaces.
+artifacts/**/*.ir whitespace=-blank-at-eol

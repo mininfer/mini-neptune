@@ -1,0 +1,10 @@
+[package]
+name = "neptune-cas"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Typed interface to Neptune's Lean algebraic repair solver"
+
+[build-dependencies]
+cc = "1"

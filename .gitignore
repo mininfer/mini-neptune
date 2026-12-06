@@ -1,0 +1,3 @@
+/target/
+.DS_Store
+/crates/neptune-cas/lean/.lake/

@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mini-Neptune architecture</title>
+  <style>
+    :root {
+      --paper: #fff;
+      --ink: #0f172a;
+      --muted: #475569;
+      --rule: #cbd5e1;
+      --accent: #0f52ba;
+      --accent-tint: #eff6ff;
+      --zone: #f8fafc;
+      --sans: system-ui, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: var(--sans);
+    }
+    main { max-width: 1008px; margin: 0 auto; padding: 32px 24px 20px; }
+    h1 {
+      margin: 0 0 12px;
+      padding-inline: 12px;
+      font: 400 clamp(2rem, 5vw, 3rem)/1.1 Georgia, serif;
+      letter-spacing: -0.045em;
+    }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    .diagram-container:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    svg { display: block; width: 100%; min-width: 960px; font-family: var(--sans); }
+    text { fill: var(--ink); }
+    .node-name { font-size: 19px; font-weight: 650; }
+    .detail { font-size: 14px; fill: var(--muted); }
+    .mono { font: 500 12px var(--mono); fill: var(--muted); }
+    .zone-label { font: 650 12px var(--mono); letter-spacing: 0.09em; }
+    .arrow { fill: none; stroke: var(--muted); stroke-width: 1.5; }
+
+    @media print {
+      main { padding: 0; }
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Mini-Neptune architecture</h1>
+    <div class="diagram-container" tabindex="0" role="region" aria-label="Architecture diagram">
+      <svg viewBox="0 0 960 600" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="architecture-title architecture-desc">
+        <title id="architecture-title">Mini-Neptune architecture</title>
+        <desc id="architecture-desc">Burn passes tensor operations to Mini-Neptune, which specializes the selected region, consults NeptuneCAS for candidate reductions, lowers Linalg to CubeCL, and falls back to Burn if execution declines.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <path d="M0 0 8 3 0 6Z" fill="var(--muted)"/>
+          </marker>
+        </defs>
+
+        <rect width="960" height="600" fill="var(--paper)"/>
+        <rect x="36" y="132" width="888" height="360" rx="8" fill="var(--zone)" stroke="var(--rule)"/>
+        <text class="zone-label" x="64" y="154">MINI-NEPTUNE · BURN FUSER</text>
+
+        <!-- Burn routing and the main path to the GPU. -->
+        <line class="arrow" x1="584" y1="52" x2="656" y2="52" marker-end="url(#arrow)"/>
+        <line class="arrow" x1="324" y1="88" x2="324" y2="172" marker-end="url(#arrow)"/>
+        <path class="arrow" d="M584 208 H768 Q776 208 776 200 V100" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+        <line class="arrow" x1="324" y1="236" x2="324" y2="276" marker-end="url(#arrow)"/>
+        <line class="arrow" x1="324" y1="352" x2="324" y2="400" marker-end="url(#arrow)"/>
+        <line class="arrow" x1="324" y1="464" x2="324" y2="520" marker-end="url(#arrow)"/>
+
+        <!-- NeptuneCAS is called by the Linalg optimizer for candidate repairs. -->
+        <line class="arrow" x1="584" y1="300" x2="656" y2="300" marker-end="url(#arrow)"/>
+        <line class="arrow" x1="656" y1="332" x2="584" y2="332" marker-end="url(#arrow)"/>
+
+        <rect x="332" y="100" width="132" height="20" rx="2" fill="var(--paper)"/>
+        <text class="mono" x="340" y="114">OperationIr</text>
+        <rect x="628" y="180" width="100" height="20" rx="2" fill="var(--zone)"/>
+        <text class="mono" x="678" y="194" text-anchor="middle">On decline</text>
+        <rect x="592" y="272" width="56" height="20" rx="2" fill="var(--zone)"/>
+        <text class="mono" x="620" y="286" text-anchor="middle">Request</text>
+        <rect x="592" y="304" width="56" height="20" rx="2" fill="var(--zone)"/>
+        <text class="mono" x="620" y="318" text-anchor="middle">Reply</text>
+
+        <g>
+          <rect x="64" y="24" width="520" height="64" rx="8" fill="var(--paper)" stroke="var(--rule)"/>
+          <text class="node-name" x="84" y="51">Burn Fusion</text>
+          <text class="detail" x="84" y="73">Receives Burn tensor ops · MiniMax H3 enables the plugin by default</text>
+        </g>
+        <g>
+          <rect x="656" y="24" width="240" height="76" rx="8" fill="var(--paper)" stroke="var(--rule)"/>
+          <text class="node-name" x="676" y="50">Burn execution</text>
+          <text class="detail" x="676" y="71">Other fusers can win the bid</text>
+          <text class="detail" x="676" y="90">Replays original ops on decline</text>
+        </g>
+        <g>
+          <rect x="64" y="172" width="520" height="64" rx="8" fill="var(--accent-tint)" stroke="var(--accent)"/>
+          <text class="node-name" x="84" y="199">Fusion region</text>
+          <text class="detail" x="84" y="221">Bid on an eligible prefix · Bind shapes and scalars · Cache the device plan</text>
+        </g>
+        <g>
+          <rect x="64" y="276" width="520" height="76" rx="8" fill="var(--paper)" stroke="var(--rule)"/>
+          <text class="node-name" x="84" y="302">pliron-linalg import and optimization</text>
+          <text class="detail" x="84" y="323">Tensor SSA, index maps and scalar bodies</text>
+          <text class="detail" x="84" y="342">Break-and-Repair for eligible reductions</text>
+        </g>
+        <g>
+          <rect x="656" y="248" width="240" height="112" rx="8" fill="var(--paper)" stroke="var(--rule)"/>
+          <text class="node-name" x="676" y="275">NeptuneCAS</text>
+          <text class="detail" x="676" y="297">Embedded Lean solver</text>
+          <text class="detail" x="676" y="317">Checks algebraic repair plans</text>
+          <text class="detail" x="676" y="337">under stated domain conditions</text>
+        </g>
+        <g>
+          <rect x="64" y="400" width="520" height="64" rx="8" fill="var(--paper)" stroke="var(--rule)"/>
+          <text class="node-name" x="84" y="427">CubeCL lowering</text>
+          <text class="detail" x="84" y="449">Plan buffers and dispatches · Generate kernels or call a matrix library</text>
+        </g>
+        <g>
+          <rect x="64" y="520" width="520" height="64" rx="8" fill="var(--paper)" stroke="var(--rule)"/>
+          <text class="node-name" x="84" y="547">CubeCL runtime</text>
+          <text class="detail" x="84" y="569">Metal and WGPU test backends · Return the GPU tensor handle to Burn</text>
+        </g>
+        <g>
+          <line x1="656" y1="520" x2="896" y2="520" stroke="var(--rule)"/>
+          <text class="zone-label" x="656" y="541">H3 MODEL EXTENSIONS</text>
+          <text class="detail" x="656" y="561">Native Metal 4 Linear and eligible</text>
+          <text class="detail" x="656" y="580">SDPA use separate dispatch paths.</text>
+        </g>
+      </svg>
+    </div>
+  </main>
+</body>
+</html>
