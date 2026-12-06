@@ -2,180 +2,203 @@
 
 The Neptune paper studies how to fuse a producer reduction whose result is used inside a consumer reduction. [Neptune, sections 3 and 4](https://arxiv.org/html/2510.08726v2#S3)
 
-## Stable Softmax and Break-and-Repair
 
-Numerically stable Softmax uses two reduction passes over each row and a third pass to write the probabilities. The examples below assume nonempty rows of finite values.
+Frameworks often use a more efficient online algorithm for common operations like softmax.
+
+```rust
+let y = burn::tensor::activation::softmax(x, 1);
+```
+
+The straightforward implementation makes three passes over each row.
 
 ```python
 for i in range(M):
-	m = -inf
-	for j in range(N):  # Producer reduction: find the row maximum.
-		m = max(m, x[i, j])
+    m = -inf
+    for j in range(N):    # Loop 1 (producer reduction): find the row maximum m.
+        m = max(m, x[i, j])
 
-	s = 0.0
-	for j in range(N):  # Consumer reduction: sum exponentials using the final maximum.
-		s += exp(x[i, j] - m)
+    s = 0.0
+    for j in range(N):    # Loop 2 (consumer reduction): sum exponentials using the final m.
+        s += exp(x[i, j] - m)
 
-	for j in range(N):  # Normalize and write each output.
-		out[i, j] = exp(x[i, j] - m) / s
+    for j in range(N):    # Loop 3 (postprocessing map): normalize and write the output.
+        out[i, j] = exp(x[i, j] - m) / s
 ```
 
-Even the first term of the second pass, `exp(x[i, 0] - m)`, depends on the final maximum `m`. The first pass determines that maximum after scanning all `N` elements.
-
-![Neptune Figure 1. The original denominator calculation, naive fusion with incorrect dependencies, and correct fusion with a repair term.](assets/neptune_fig1.png)
-
-Figure 1 shows the denominator calculation in isolation. Panels (a) and (d) show the original max, exponential, and sum. Panels (b) and (e) show the error from using a running maximum without correcting earlier terms. Panels (c) and (f) show the repaired result. [Neptune, Figure 1](https://arxiv.org/html/2510.08726v2#S2.F1)
-
-*Neptune* (PLDI 2026) calls its two-step approach **Break-and-Repair**. The two reductions share one scan and keep a constant amount of reduction state per row. The shared scan saves a read of the row from GPU memory when computing the denominator. [Neptune, sections 4.1 and 4.2](https://arxiv.org/html/2510.08726v2#S4.SS1)
-
-1. **Break.** Fuse the producer and consumer into the same scan. The consumer accumulates a partial sum $t$ relative to the current producer state $r$, the running maximum.
-2. **Repair.** When a new sample or a block merge changes $r$ to $r'$, apply $h(t,r,r')$ to express the old sum relative to the new maximum. The update uses the saved sum and the two maxima, so it can reuse earlier contributions without reading their samples again.
-
-For Softmax, the repair multiplies the old sum by $\exp(r-r')$. The final pass still normalizes each sample and writes its probability.
-
-```python
-def f(a, b):  # Combine two consumer values.
-	return a + b
-
-def g(r, c):  # Compute the contribution of sample c at state r.
-	return exp(c - r)
-
-def h(t, r, r_next):  # Express the old partial sum at the new maximum.
-	return t * exp(r - r_next)
-
-for i in range(M):
-	r, t = -inf, 0.0
-	for j in range(N):
-		c = x[i, j]
-		r_next = max(r, c)
-		t = f(h(t, r, r_next), g(r_next, c))
-		r = r_next
-
-	for j in range(N):
-		out[i, j] = g(r, x[i, j]) / t
-```
-
-## Repairing a partial reduction
-
-The Tag Update Lemma explains when $h$ can repair a whole reduction from its partial result. Let $r$ and $r'$ be the old and new producer states, $c$ a sample, and $x \mathbin{\odot_f} y = f(x,y)$ the consumer's associative combine operation. The repair must satisfy two laws over the stated domain. [Neptune, equations (3) and (4) and Lemma 4.3](https://arxiv.org/html/2510.08726v2#S4.SS1)
-
-**Argument replacement.** Repairing a single contribution gives the contribution computed at the new producer state.
-
-$$
-h\bigl(g(r,c), r, r'\bigr) = g(r',c).
-$$
-
-**Preservation of the combine operation.** You can combine the partial results before or after repairing them.
-
-$$
-h\bigl(x \mathbin{\odot_f} y, r, r'\bigr)
-  = h(x,r,r') \mathbin{\odot_f} h(y,r,r').
-$$
-
-Let $T_B(r)$ be the result of combining the contributions $g(r,c)$ for the samples in block $B$. The two laws give $h(T_B(r),r,r')=T_B(r')$ by induction over the samples. When the reduction uses the consumer's identity as a partial result, the repair must also preserve that identity.
-
-The same repair gives the original result in exact arithmetic whether the schedule updates a single running state or merges independent blocks in a parallel tree. For two blocks with states $(r_A,t_A)$ and $(r_B,t_B)$, first combine the producer states using $r^* = r_A \oplus r_B$. Then repair both consumer states to that common producer state and combine them.
-
-$$
-t^* = h(t_A,r_A,r^*) \mathbin{\odot_f} h(t_B,r_B,r^*).
-$$
-
-For stable Softmax, block $B$ keeps $m_B=\max_{i\in B} x_i$ and $s_B=\sum_{i\in B}\exp(x_i-m_B)$. Merging two nonempty blocks with finite maxima gives
-
-$$
-m=\max(m_A,m_B), \qquad s=e^{m_A-m}s_A+e^{m_B-m}s_B.
-$$
-
-The merge works across SIMD lanes, threadgroups, or Split-K partitions. Each multiplier applies to the whole partial sum for its block. [Neptune's rolling and Split-K updates](https://arxiv.org/html/2510.08726v2#S4.SS2)
-
-## Auxiliary statistics
-
-### Mean and variance
-
-Sample variance uses two reduction passes over a row. The first computes its mean. The second sums the squared deviations from that mean. The examples below assume finite values and at least two samples per row.
+Online softmax combines the first two passes.
 
 ```python
 for i in range(M):
-	total = 0
-	for j in range(N):  # Producer reduction: compute the row mean.
-		total += x[i, j]
-	m = total / N
+    m, s = -inf, 0.0
+    for j in range(N):    # Pass 1: update the running maximum and sum of exponentials.
+        c = x[i, j]
+        m_next = max(m, c)
+        s = s * exp(m - m_next) + exp(c - m_next)
+        m = m_next
 
-	t = 0
-	for j in range(N):  # Consumer reduction: use the final mean.
-		t += (x[i, j] - m) ** 2
-
-	out[i] = t / (N - 1)
+    for j in range(N):    # Pass 2: normalize and write the output.
+        out[i, j] = exp(x[i, j] - m) / s
 ```
 
-If the two passes share one loop, the running mean can change after earlier squared deviations have entered the sum. Neptune's algebraic solver fails to derive a repair for this case. A Welford-style algorithm can compute both reductions in one pass. [Neptune, section 4.2](https://arxiv.org/html/2510.08726v2#S4.SS2)
+When the maximum increases from `m` to `m_next`, every previous exponent decreases by the same amount. We can factor that change out of the sum. We multiply the running sum `s` by `exp(m - m_next)` and then add the current term. This multiplication repairs the sum for the new maximum.
 
-For a block $B$, let $S_B(c)=\sum_{i\in B}(x_i-c)^2$ be the sum of squared deviations at center $c$. The blocks `[0, 0]` and `[0, 0, 0]` both have mean $m=0$ and $S_B(m)=0$. At the new center $m'=1$, their sums are 2 and 3. A repair that receives only $(S_B(m),m,m')$ gets $(0,0,1)$ for both blocks. It needs the sample count to tell the blocks apart.
+Neptune gives the compiler a way to derive this repair term automatically, so it can fuse other reductions with similar dependencies.
 
-NeptuneCAS expands each squared deviation at the new center in terms of its deviation at the old center. With $\delta=m-m'$ and $n=|B|$, the block sum is
+## Break-and-Repair in Neptune
+
+We use the notation and derivation from the original paper.
+
+### Notation
+
+1. **Affine access function.** $\phi(\mathbf{i})$ maps the iteration vector $\mathbf{i}$ to the coordinates of the tensor element $X[\phi(\mathbf{i})]$.
+2. **Loop nest.** $\text{nest}(\mathbf{i} : \mathbf{n}) \{ s \}$ denotes $K$ perfectly nested loops with lower bounds normalized to $0$ and upper bounds $\mathbf{n} = (n_1, \dots, n_K)$. In lexicographic order, the predecessor of $\mathbf{i}$ is $\text{prev}(\mathbf{i})$ and its successor is $\text{next}(\mathbf{i})$.
+3. **Reduction loop nest.** We partition the axes into outer **map loops** $(\mathbf{i} : \mathbf{n})$ and inner **reduction loops** $(\mathbf{j} : \mathbf{m})$.
+
+   $$
+   \text{rnest}(\mathbf{i} : \mathbf{n},\; \mathbf{j} : \mathbf{m}) \Bigl\{\; X[\phi(\mathbf{i})] = X[\phi(\mathbf{i})] \mathbin{\odot_f} \text{expr}(\mathbf{i}, \mathbf{j}) \;\Bigr\}
+   $$
+
+   The binary reduction operator $\odot_f$ is **associative**, so $(a \mathbin{\odot_f} b) \mathbin{\odot_f} c = a \mathbin{\odot_f} (b \mathbin{\odot_f} c)$. Examples include $+$, $\max$, $\min$, and $\times$.
+
+4. **Explicit reduction.**
+
+   $$
+   \mathcal{R}\bigl(f,\; 0 \preceq \mathbf{j} \preceq \mathbf{j}_0,\; g(\mathbf{i}, \mathbf{j})\bigr) \;:=\; g(\mathbf{i}, 0) \mathbin{\odot_f} g(\mathbf{i}, 1) \mathbin{\odot_f} \cdots \mathbin{\odot_f} g(\mathbf{i}, \mathbf{j}_0).
+   $$
+
+5. **Iteration tag.** $X[\phi(\mathbf{i})]^{\langle j \rangle}$ denotes the value in the reduction slot $X[\phi(\mathbf{i})]$ immediately after reduction iteration $j$.
+
+### Problem statement
+
+Consider a consumer reduction loop $L_t$. It reads the results of $N$ upstream **producer reductions**, $\mathbf{r}(\mathbf{i}) = (X_{r_1}[\phi_{r_1}(\mathbf{i})], \dots, X_{r_N}[\phi_{r_N}(\mathbf{i})]) \in \mathcal{X}^N$, indexed only by the map coordinates $\mathbf{i}$. It also reads $M$ **non-reduction inputs** $\mathbf{c}(\mathbf{i}, \mathbf{j}) \in \mathcal{X}^M$. [Neptune, Section 4.2, Equations 6–9](https://arxiv.org/html/2510.08726v2#S4.E6)
 
 $$
-S_B(m') = S_B(m) + 2\delta \sum_{i\in B}(x_i-m) + n\delta^2.
+\operatorname{rnest}(\mathbf{i}:\mathbf{n},\;\mathbf{j}:\mathbf{m})
+\left\{
+X_t[\phi_t(\mathbf{i})] = X_t[\phi_t(\mathbf{i})] \mathbin{\odot_f} g\bigl(\mathbf{r}(\mathbf{i}),\;\mathbf{c}(\mathbf{i},\mathbf{j})\bigr)
+\right\}.
 $$
 
-The middle term vanishes because $m$ is the mean of the samples in $B$. The last term contributes one copy of $\delta^2$ per sample. Given the block mean and the exact sample count, NeptuneCAS derives and verifies the repair in exact arithmetic. [Lean derivation and proof](../crates/neptune-cas/lean/Tests/AuxBasis.lean#L42)
+We seek a **reduction repair function** $h : \mathcal{X} \times \mathcal{X}^N \times \mathcal{X}^N \to \mathcal{X}$. Given a partial result $t$ computed under the old producer state $\mathbf{r}$, it returns the partial result for the new state $\mathbf{r}'$ without rereading $\mathbf{c}$. *It suffices for $h$ to satisfy two algebraic axioms on its domain.*
+
+- **Axiom 1 (parameter substitution)**
+
+  $$
+  h\bigl(g(\mathbf{r}, \mathbf{c}),\; \mathbf{r},\; \mathbf{r}'\bigr) = g(\mathbf{r}', \mathbf{c}), \qquad \forall \mathbf{r}, \mathbf{r}' \in \mathcal{X}^N,\; \mathbf{c} \in \mathcal{X}^M.
+  $$
+
+- **Axiom 2 (distributivity over $f$, or the monoid homomorphism property)**
+
+  $$
+  h\bigl(x \mathbin{\odot_f} y,\; \mathbf{r},\; \mathbf{r}'\bigr) = h(x, \mathbf{r}, \mathbf{r}') \;\mathbin{\odot_f}\; h(y, \mathbf{r}, \mathbf{r}'), \qquad \forall x, y \in \mathcal{X},\; \mathbf{r}, \mathbf{r}' \in \mathcal{X}^N.
+  $$
+
+For a prefix $g(\mathbf{r}_0, \mathbf{c}_1) \mathbin{\odot_f} g(\mathbf{r}_0, \mathbf{c}_2)$, Axiom 2 distributes the repair over the two terms. Axiom 1 then replaces $\mathbf{r}_0$ with $\mathbf{r}_1$ in each term.
+
+### Synthesizing a candidate repair function
+
+1. **Use partial inversion to satisfy Axiom 1 (Equation 5 in the paper).**
+
+   For a scalar input $c$, suppose we can invert $g(\mathbf{r}, c) = t$ with respect to $c$ to obtain $c = g_c^{-1}(\mathbf{r}, t)$. We then define
+
+   $$
+   h(t, \mathbf{r}, \mathbf{r}') := g\bigl(\mathbf{r}',\; g_c^{-1}(\mathbf{r}, t)\bigr)
+   $$
+
+   This construction satisfies Axiom 1. For softmax, $f = +$ and $g(r, c) = \exp(c - r)$. Solving for the input gives $c = r + \ln t$, so $h(t, r, r') = \exp((r + \ln t) - r') = t \cdot \exp(r - r')$.
+
+2. **Use Axiom 2 to reject invalid candidates.**
+
+   Partial inversion alone does not guarantee distributivity. For $f = +$ and $g(r, c) = c + r$, inversion gives $h(t, r, r') = t - r + r'$. This candidate violates Axiom 2 whenever $r' \ne r$.
+
+   $$
+   h(x + y, r, r') = x + y + (r' - r) \neq (x + r' - r) + (y + r' - r) = x + y + 2(r' - r).
+   $$
+
+   Without the iteration count $k$, the partial sum $t$ alone cannot tell us how many times to add $r' - r$.
+
+3. **Change variables (Section 4.2 of the paper).**
+
+   In many deep learning operators, we cannot recover $\mathbf{c}$ from the output. Examples include $g(r, c) = \exp(r - \operatorname{relu}^2(c))$ and the SoftCap attention term $g(m, (q, k, b)) = \exp(\tau \tanh(q \cdot k / \tau) + b - m)$. Since $\mathbf{c}$ stays fixed as $\mathbf{r} \to \mathbf{r}'$, we can replace a maximal subexpression that depends only on $c$ with a single symbol $C := g_c(\mathbf{c})$. This gives $g(\mathbf{r}, \mathbf{c}) \equiv g_0(\mathbf{r}, C)$. We then need only invert the outer function $g_0$ with respect to its second argument.
+
+   $$
+   h(t, \mathbf{r}, \mathbf{r}') = g_0\bigl(\mathbf{r}',\; g_0^{-1}(\mathbf{r}, t)\bigr).
+   $$
+
+   > **Fast path for separable expressions.** Factoring $\exp(A + B) = \exp(A)\exp(B)$ can expose **multiplicative separability** for `Sum`. If $g_0(\mathbf{r}, C) = \alpha(\mathbf{r})\beta(C)$, the repair is $h = t \cdot \alpha(\mathbf{r}') / \alpha(\mathbf{r})$, provided $\alpha(\mathbf{r}) \ne 0$. For `Max` and `Min`, **additive separability** gives a similar shortcut. If $g_0(\mathbf{r}, C) = \alpha(\mathbf{r}) + \beta(C)$, the repair is $h = t - \alpha(\mathbf{r}) + \alpha(\mathbf{r}')$. Both cases avoid inverting $\beta(C)$.
+
+### Lemma 4.3 (Tag Update Lemma)
+
+Fix the outer map coordinates $\mathbf{i}$. Write $C_j := C[\phi_c(\mathbf{i}, j)]$, $X_r^{\langle j \rangle} := X_r[\phi_r(\mathbf{i})]^{\langle j \rangle}$, and $R_{j_0}^{\langle j_f \rangle} := \mathcal{R}(f, 0 \preceq j' \preceq j_0, g(X_r^{\langle j_f \rangle}, C_{j'}))$.
+
+**Claim.** If $f$ is associative and $h$ satisfies Axioms 1 and 2, the following identity holds for every prefix $0 \preceq j_0$ and any two state tags $j_f, j_t$.
 
 $$
-S_B(m') = S_B(m) + n(m-m')^2.
+h\Bigl(R_{j_0}^{\langle j_f \rangle},\; X_r^{\langle j_f \rangle},\; X_r^{\langle j_t \rangle}\Bigr) = R_{j_0}^{\langle j_t \rangle}.
 $$
 
-The rolling update starts with the first sample as the mean of a one-sample block. At each step, `h` repairs the old sum using the old count `n`. The update then adds `g(m_next, c)`, the incoming sample's contribution at the new mean.
+**Proof.** We proceed by induction on $j_0$.
+
+- **Base case ($j_0 = 0$).** Since $R_0^{\langle j_f \rangle} = g(X_r^{\langle j_f \rangle}, C_0)$, Axiom 1 gives $h(g(X_r^{\langle j_f \rangle}, C_0), X_r^{\langle j_f \rangle}, X_r^{\langle j_t \rangle}) = g(X_r^{\langle j_t \rangle}, C_0) = R_0^{\langle j_t \rangle}$.
+
+- **Inductive step ($j \to \text{next}(j)$).** By associativity of $f$, $R_{\text{next}(j)}^{\langle j_f \rangle} = R_j^{\langle j_f \rangle} \mathbin{\odot_f} g(X_r^{\langle j_f \rangle}, C_{\text{next}(j)})$. Applying $h$ gives
+
+  $$
+  \begin{aligned}
+  h\Bigl(R_{\text{next}(j)}^{\langle j_f \rangle},\; X_r^{\langle j_f \rangle},\; X_r^{\langle j_t \rangle}\Bigr)
+  &\overset{\text{Axiom 2}}{=} h\Bigl(R_j^{\langle j_f \rangle}, X_r^{\langle j_f \rangle}, X_r^{\langle j_t \rangle}\Bigr) \;\mathbin{\odot_f}\; h\Bigl(g\bigl(X_r^{\langle j_f \rangle}, C_{\text{next}(j)}\bigr), X_r^{\langle j_f \rangle}, X_r^{\langle j_t \rangle}\Bigr) \\
+  &\overset{\text{IH + Axiom 1}}{=} R_j^{\langle j_t \rangle} \;\mathbin{\odot_f}\; g\bigl(X_r^{\langle j_t \rangle}, C_{\text{next}(j)}\bigr) \;=\; R_{\text{next}(j)}^{\langle j_t \rangle}. \qquad \blacksquare
+  \end{aligned}
+  $$
+
+### The algorithm in code
+
+We can now express online softmax in terms of the reduction operator, the per-element function, and the repair function.
 
 ```python
-def f(a, b):  # Combine two consumer values.
-	return a + b
+def f(a, b):
+    return a + b
 
-def g(m, c):  # Compute the squared deviation of sample c.
-	return (c - m) ** 2
+def g(r, c):
+    return exp(c - r)
 
-def h(t, m, m_next, n):  # Recenter the sum for the n earlier samples.
-	return t + n * (m - m_next) ** 2
+def h(t, r, r_next):
+    return t * exp(r - r_next)
 
 for i in range(M):
-	m, n, t = x[i, 0], 1, 0
-	for j in range(1, N):
-		c = x[i, j]
-		n_next = n + 1
-		m_next = m + (c - m) / n_next
-		t = f(h(t, m, m_next, n), g(m_next, c))
-		m, n = m_next, n_next
-
-	out[i] = t / (n - 1)
+    r, t = -inf, 0.0
+    for j in range(N):
+        c = x[i, j]
+        r_next = max(r, c)
+        t = f(h(t, r, r_next), g(r_next, c))
+        r = r_next
+    for j in range(N):
+        out[i, j] = g(r, x[i, j]) / t
 ```
 
-### Weighted centering in Burn
+## Examples
 
-The same approach applies to the weighted centered sum that Mini-Neptune rewrites in Burn. For fixed sample weights $q_i$, the auxiliary statistic is the sum of the weights.
+| Operator or case | Formula | Reduction operator $f$ | Term $g$ | Prefix $t$ | State $r \to r'$ | Substitution $C$ or auxiliary statistics $\mathbf{a}$ | Repair function $h$ and domain conditions |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Online softmax** | $y_j = \frac{e^{x_j-r}}{\sum_k e^{x_k-r}},\quad r = \max_k x_k$ | $a + b$ | $e^{c - r}$ | $\sum_{k \in A} e^{c_k - r}$ | Maximum $r \to r'$ | $c = x_j$ | $h = t e^{r - r'}$ |
+| **RMSNorm $\to$ maximum** | $y = \max_j \frac{x_j}{\sqrt{r+\varepsilon}},\quad r = \operatorname{mean}_j(x_j^2)$ | $\max(a, b)$ | $c / \sqrt{r + \varepsilon}$ | $\max_{k \in A} g(r, c_k)$ | Mean square $r \to r'$ | $c = x_j,\; \varepsilon > 0$ | $h = t \sqrt{r + \varepsilon} / \sqrt{r' + \varepsilon}$. The slope is positive for $r, r' \ge 0$. |
+| **Weighted sum of attention value vectors** | $y = \sum_j e^{z_j-r}v_j,\quad r = \max_j z_j$ | $a + b$ | $v e^{z - r}$ | $\sum_{k \in A} v_k e^{z_k - r}$ | Maximum score $r \to r'$ | $C = v e^z,\; g_0 = e^{-r} C$ | $h = t e^{r - r'}$. Evaluate each new term as $v e^{z - r'}$ inside the loop. |
+| **Performer attention** | $y_i = \frac{\sum_j w_{ij}v_j}{\sum_j w_{ij}},\quad w_{ij} = \psi(q_i)^\top\psi(k_j)$, where $\psi$ is a random feature map. | $a + b$ | $\alpha e^{c_1 - r_1 - \beta c_2 c_3} / r_2$ | $\sum_{k \in A} g(\mathbf{r}, \mathbf{c}_k)$ | $(r_1, r_2) \to (r'_1, r'_2)$ | $C = \alpha e^{c_1 - \beta c_2 c_3}$ | $h = t (r_2 / r'_2) e^{r_1 - r'_1}$ for $r_2, r'_2 \ne 0$. |
+| **Numerically stable $L^2$ norm** | $y = r\sqrt{\sum_j (x_j/r)^2},\quad r = \max_j \lvert x_j \rvert$. When $r=0$, $y=0$. | $a + b$ | $(c / r)^2$ | $\sum_{k \in A} (c_k / r)^2$ | Maximum absolute value $r \to r'$ | $c = \lvert x_j \rvert \ge 0$ | $h = t (r / r')^2$ for $r, r' > 0$. |
+| **Sum of exponentials with squared ReLU** | $y = \sum_j e^{r-\operatorname{relu}(c_j)^2}$ | $a + b$ | $e^{r - \operatorname{relu}(c)^2}$ | $\sum_{k \in A} g(r, c_k)$ | Scalar $r \to r'$ | $C = \operatorname{relu}(c)^2$ | $h = t e^{r' - r}$ |
+| **Sum with a shift** *(requires extra state)* | $y = \sum_j (c_j+r)$ | $a + b$ | $c + r$ | $\sum_{k \in A} (c_k + r)$ | Shift $r \to r'$ | The count is missing. Both $[0]$ and $[0,0]$ give $t=0$ when $r=0$. | No function $h(t, r, r')$ suffices. With $\mathbf{a} = n$, the repair is $t + n(r' - r)$. |
+| **General sum of squared differences** *(requires extra state)* | $y = \sum_j (c_j-r)^2$ | $a + b$ | $(c - r)^2$ | $\sum_{k \in A} (c_k - r)^2$ | Arbitrary reference value $r \to r'$ | The sign is lost. The two inputs $c = \pm 1$ both give $t = 1$ when $r = 0$. | No function $h(t, r, r')$ suffices. With $(n, u)$, where $u = \sum_{k \in A}(c_k-r)$, the repair is $t + 2(r - r')u + n(r - r')^2$. For the old and new means, this reduces to $t + n(\mu - \mu')^2$. |
 
-$$C_B(m)=\sum_{i\in B}q_i(x_i-m),\qquad Q_B=\sum_{i\in B}q_i.$$
+## Extending the method to variance
 
-Moving the center from $m$ to $m'$ changes each weighted term by $q_i(m-m')$. Adding those changes gives the repair
+The paper gives variance as an example that Neptune cannot handle automatically. Let $\mu_N=\frac1N\sum_{i=1}^{N}x_i,t_N=\sum_{i=1}^{N}(x_i-\mu_N)^2$. Welford’s algorithm shows that we can update both the mean $\mu_N$ and the sum of squared deviations $t_N$ in a single pass. [Neptune, Section 4.2](https://arxiv.org/html/2510.08726v2#S4.SS2) · [Welford, 1962](https://doi.org/10.1080/00401706.1962.10490022)
 
-$$C_B(m')=C_B(m)+(m-m')Q_B.$$
-
-The weight sum must cover the same samples as the centered sum. When the graph lacks that sum, NeptuneCAS requests it as an auxiliary reduction. Mini-Neptune checks the indexing and the FP32 evaluation before applying the rewrite. For eligible inputs, it computes $\sum x_i$, $\sum q_i$, and $\sum q_i x_i$ in one Linalg reduction. It obtains the mean from $\sum x_i$ and applies the repair to the weighted sum computed at center zero. [Burn rewrite](../src/linalg/neptune_opt.rs#L766) · [Implementation](implementation.md#neptunecas)
-
-### Centered covariance
-
-The same expansion explains why a centered covariance can be expressed in terms of raw sums. For weights $w_i$ and centers $a,b$,
+Neptune’s method does not use the iteration count $j$.
 
 $$
-\sum_i w_i(x_i-a)(y_i-b)
- = \sum_i w_i x_i y_i
- - b \sum_i w_i x_i
- - a \sum_i w_i y_i
- + ab \sum_i w_i.
+\begin{aligned}
+\mu_{j+1}&=\mu_j+\frac{x-\mu_j}{j+1},\\
+t_{j+1}&=\underbrace{t_j+j(\mu_j-\mu_{j+1})^2}_{\text{previous sum adjusted to the new mean}}
++\underbrace{(x-\mu_{j+1})^2}_{\text{contribution of the new sample}}.
+\end{aligned}
 $$
-
-This identity describes which statistics suffice in exact arithmetic. A compiler implementation still needs a supported source pattern, compatible statistics, and a safe evaluation order. [Auxiliary-statistic definitions](../crates/neptune-cas/lean/Define/AuxBasis.lean) · [Block proof](../crates/neptune-cas/lean/Verification/AuxBasisSound.lean)
-
-## Proof assumptions and floating-point execution
-
-The checker proves refinement for accepted plans over the stated real-valued model. Its assumptions include the declared variable domains and any facts about the samples behind an auxiliary statistic. The proof does not establish that the importer supplied those facts correctly or that a GPU evaluates the same identity bit for bit. [Plan soundness](../crates/neptune-cas/lean/Verification/Soundness.lean)
-
-For example, an exponential is strictly positive over the reals, but it can underflow to zero in FP32. An all-negative-infinity Softmax row also needs the behavior of the source operation instead of the finite-block formula above. The optimizer checks its floating-point preconditions, and device tests compare the resulting behavior at the Burn boundary. [Floating-point checks](../crates/neptune-cas/lean/Verification/FloatSafety.lean) · [Correctness and evaluation](evaluation.md)
