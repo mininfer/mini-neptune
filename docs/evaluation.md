@@ -6,13 +6,13 @@ The [test suite description](tests.md) documents the test macro, Burn parity and
 
 ## Lean and the compiler
 
-Compiler unit tests live under `src/`. [Rust Linalg tests](../src/linalg/tests) exercise operation construction, fusion and repair through the Linalg implementation. NeptuneCAS keeps its Rust unit tests in its own `src/tests.rs` and its Lean regressions in the Lean package. The top-level `tests/` directory holds the Burn integration matrix, its helpers, and the opt-in Softmax timing test.
+Compiler unit tests live under `src/`. [Rust Linalg tests](../src/linalg/tests) exercise operation construction, fusion and repair through the Linalg implementation. The [NeptuneCAS integration tests](../crates/neptune-cas/tests/solve.rs) call the public Rust API. They evaluate the returned fold on concrete inputs both sequentially and at every split into two nonempty blocks. The target values come from the original formulas. The repository-level `tests/` directory holds the Burn integration matrix and its helpers.
 
-Run the proof and regression modules from the Lean package directory. Run the Rust NeptuneCAS tests from the repository root to exercise request encoding, native calls, and reply decoding with the installed toolchain. [Lean package](../crates/neptune-cas/lean/lakefile.toml) · [NeptuneCAS Rust tests](../crates/neptune-cas/src/tests.rs)
+The [Lean audit](../crates/neptune-cas/lean/Audit.lean) checks the solution type, proof dependencies and v4 export. Both builds run the audit. From the repository root run the following commands to rebuild the proofs and compare numerical outputs.
 
 ```sh
 (cd crates/neptune-cas/lean && lake --wfail build)
-cargo test --locked -p neptune-cas
+cargo test --locked -p neptune-cas --test solve
 ```
 
 The compiler tests exercise admitted and rejected rewrites. Some cases run the same operation through ordinary Burn, directly lowered Linalg, and optimized Linalg. A difference between the first two points to import or lowering. A difference introduced by the third points to the rewrite or the lowering chosen for it. [Linalg rewrite tests](../src/linalg/tests/repairs.rs) · [Stage comparisons](../src/fuser.rs#L959)

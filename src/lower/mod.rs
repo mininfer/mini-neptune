@@ -31,7 +31,10 @@ use pliron_linalg::pliron::r#type::Typed;
 use pliron_linalg::pliron_mlir_builtin::types::{ElementType, tensor_parts};
 use pliron_linalg::{
     ops::FillOp,
-    pliron::{linked_list::ContainsLinkedList, operation::Operation, value::Value},
+    pliron::{
+        builtin::attributes::UnitAttr, ident, linked_list::ContainsLinkedList,
+        operation::Operation, value::Value,
+    },
     pliron_arith::ops::ConstantOp,
 };
 use pliron_tensor::ops::EmptyOp;
@@ -202,7 +205,7 @@ impl Executable {
             tensors.push(TensorSpec::read(p, v)?);
             defs.insert(v, Source::Buffer(i));
         }
-        let mut nodes = Vec::new();
+        let mut nodes: Vec<Node> = Vec::new();
         let ctx = &p.ctx;
         let term = p.block.deref(ctx).get_terminator(ctx)?;
         for (ordinal, op) in p.block.deref(ctx).iter(ctx).enumerate() {
@@ -229,7 +232,24 @@ impl Executable {
                 defs.insert(*val, Source::Splat(scalar::literal(ctx, v)?));
                 continue;
             }
-            let loops = Loops::from_op(p, op, &defs)?;
+            let mut loops = Loops::from_op(p, op, &defs)?;
+            if node
+                .attributes
+                .get::<UnitAttr>(&ident!("neptune_block_merge"))
+                .is_some()
+            {
+                // Inline the single-use singleton map without materializing
+                // its state vectors. Its SSA outputs are private to this merge.
+                let lift = nodes.pop()?;
+                for v in node.operands().take(lift.outputs.len()) {
+                    if v.uses(ctx).len() != 1 {
+                        return None;
+                    }
+                    defs.remove(&v);
+                }
+                loops.inline_singleton(lift.loops, &lift.outputs)?;
+                tensors.truncate(tensors.len() - lift.outputs.len());
+            }
             let mut outputs = Vec::new();
             for v in results {
                 let id = tensors.len();
@@ -420,7 +440,11 @@ impl Executable {
                         ));
                     }
                     if let Some(Step::Loops(prev)) = steps.last_mut()
-                        && (prev.fuse_reduction(&dispatch) || prev.fuse_epilogue(&dispatch))
+                        && ((i + 1 == nodes.len()
+                            && n.outputs == [output]
+                            && prev.fuse_row_finish(&dispatch))
+                            || prev.fuse_reduction(&dispatch)
+                            || prev.fuse_epilogue(&dispatch))
                     {
                         continue;
                     }

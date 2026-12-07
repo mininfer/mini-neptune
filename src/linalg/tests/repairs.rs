@@ -53,8 +53,13 @@ fn independent_reductions_with_a_common_output_are_not_a_pair() {
 
 #[test]
 fn scaled_exponential_preserves_unproved_maps_initial_values_and_coefficients() {
-    for (weight, transposed, init) in [(2., true, 0.), (2., false, 7.), (f32::MAX, false, 0.)] {
-        let mut p = scaled_mass_fixture(weight, transposed, init);
+    for (weight, transposed, init) in [
+        (2., true, 0.),
+        (2., false, 7.),
+        (3., false, 0.),
+        (f32::MAX, false, 0.),
+    ] {
+        let mut p = scaled_mass_fixture(weight, transposed, init, f32::NEG_INFINITY);
         let source = p.to_string();
         neptune_optimize(&mut p).unwrap();
         assert_eq!(source, p.to_string());
@@ -75,14 +80,14 @@ fn rejects_column_denominator_without_mutating_square_graph() {
     assert_eq!(original, p.to_string());
 }
 
-fn scaled_mass_fixture(weight: f32, transposed: bool, init: f32) -> LinalgIr {
+fn scaled_mass_fixture(weight: f32, transposed: bool, init: f32, initial_max: f32) -> LinalgIr {
     let shape = [3, 3];
     let mut p = LinalgIr::new(&[&shape], &[3]).unwrap();
     let x = p.inputs()[0];
     let m = p
         .reduce(
             &[x],
-            &[f32::NEG_INFINITY],
+            &[initial_max],
             1,
             &shape,
             Box::new(|ctx, b, a| Ok(vec![scalar!(ctx, b, MaximumFOp, a[0], a[1])])),
@@ -134,21 +139,131 @@ fn scaled_exponential_sum_executes_the_repaired_fused_scalar_body() {
         ],
         [3, 3],
     );
-    for optimize in [false, true] {
-        let mut ir = scaled_mass_fixture(2., false, 0.);
-        if optimize {
-            neptune_optimize(&mut ir).unwrap();
+    for initial_max in [f32::NEG_INFINITY, f32::MIN] {
+        for weight in [0.5, 1., 2.] {
+            for optimize in [false, true] {
+                let mut ir = scaled_mass_fixture(weight, false, 0., initial_max);
+                if optimize {
+                    neptune_optimize(&mut ir).unwrap();
+                }
+                let reductions = reducers(&ir);
+                assert_eq!(reductions.len(), if optimize { 1 } else { 2 });
+                if optimize {
+                    assert_eq!(reductions[0].inputs(&ir.ctx).len(), 2);
+                }
+                let result = run_on_device(ir, [input.clone()]);
+                assert!((result[0] - weight * (2. + (-1f32).exp())).abs() < 1e-6);
+                assert_eq!(result[1], 2. * weight);
+                if initial_max == f32::MIN {
+                    assert_eq!(result[2], 0.);
+                } else {
+                    assert!(result[2].is_nan());
+                }
+            }
         }
-        let n = ir
-            .block
-            .deref(&ir.ctx)
-            .iter(&ir.ctx)
-            .filter(|&o| Operation::is_op::<ReduceOp>(o, &ir.ctx))
-            .count();
-        assert_eq!(n, if optimize { 1 } else { 2 });
-        let result = run_on_device(ir, [input.clone()]);
-        assert!((result[0] - (4. + 2. * (-1f32).exp())).abs() < 1e-6);
-        assert_eq!(result[1], 4.);
-        assert!(result[2].is_nan());
     }
+}
+
+#[test]
+fn fp32_lowering_requires_nonempty_blocks_with_exact_prefix_counts() {
+    let limit = 1 << f32::MANTISSA_DIGITS;
+    assert!(!exact_block_count(0));
+    assert!(exact_block_count(1));
+    assert!(exact_block_count(limit));
+    assert!(!exact_block_count(limit + 1));
+}
+
+#[test]
+fn weighted_sum_preserves_an_inline_divisor_different_from_the_axis_extent() {
+    let shape = [2, 3];
+    let mut p = LinalgIr::new(&[], &[2]).unwrap();
+    let x = p.fill(&shape, 2.);
+    let q = p.fill(&shape, 3.);
+    let sum = |p: &mut LinalgIr, v| {
+        p.reduce(
+            &[v],
+            &[0.],
+            1,
+            &shape,
+            Box::new(|ctx, b, a| Ok(vec![scalar!(ctx, b, AddFOp, a[0], a[1])])),
+        )
+        .unwrap()[0]
+    };
+    let sx = sum(&mut p, x);
+    let term = p
+        .generic(
+            &[x, q, sx],
+            vec![dims_map(2, [0, 1]), dims_map(2, [0, 1]), dims_map(2, [0])],
+            &shape,
+            1,
+            Box::new(|ctx, b, a| {
+                let two = constant(ctx, b, 2.);
+                let shift = scalar!(ctx, b, DivFOp, a[2], two);
+                let centered = scalar!(ctx, b, SubFOp, a[0], shift);
+                Ok(vec![scalar!(ctx, b, MulFOp, centered, a[1])])
+            }),
+        )
+        .unwrap()[0];
+    let output = sum(&mut p, term);
+    p.finish(output).unwrap();
+    neptune_optimize(&mut p).unwrap();
+    assert_eq!(reducers(&p).len(), 1);
+    // Each row has three terms 3 * (2 - 6/2). Replacing 2 by the extent gives zero.
+    assert_eq!(crate::lower::run_on_device(p, []), [-9., -9.]);
+}
+
+#[test]
+fn fold_preserves_shared_sum_and_non_extent_divisor_on_a_leading_axis() {
+    use burn_backend::TensorData;
+    let shape = [3, 2];
+    let mut p = LinalgIr::new(&[&shape], &[2]).unwrap();
+    let x = p.inputs()[0];
+    let sum = |p: &mut LinalgIr, v| {
+        p.reduce(
+            &[v],
+            &[0.],
+            0,
+            &shape,
+            Box::new(|ctx, b, a| Ok(vec![scalar!(ctx, b, AddFOp, a[0], a[1])])),
+        )
+        .unwrap()[0]
+    };
+    let sx = sum(&mut p, x);
+    let cost = p
+        .generic(
+            &[x, sx],
+            vec![dims_map(2, [0, 1]), dims_map(2, [1])],
+            &shape,
+            1,
+            Box::new(|ctx, b, a| {
+                let two = constant(ctx, b, 2.);
+                let target = scalar!(ctx, b, DivFOp, a[1], two);
+                let d = scalar!(ctx, b, SubFOp, a[0], target);
+                Ok(vec![scalar!(ctx, b, MulFOp, d, d)])
+            }),
+        )
+        .unwrap()[0];
+    let energy = sum(&mut p, cost);
+    let both = p
+        .generic(
+            &[sx, energy],
+            vec![dims_map(1, [0]); 2],
+            &[2],
+            1,
+            Box::new(|ctx, b, a| Ok(vec![scalar!(ctx, b, AddFOp, a[0], a[1])])),
+        )
+        .unwrap()[0];
+    p.finish(both).unwrap();
+    assert_eq!(reducers(&p).len(), 2);
+    neptune_optimize(&mut p).unwrap();
+    let reduced = reducers(&p);
+    assert_eq!(reduced.len(), 1);
+    assert_eq!(reduced[0].dimensions(&p.ctx), [0]);
+    assert_eq!(reduced[0].inputs(&p.ctx).len(), 4);
+    let text = p.to_string();
+    neptune_optimize(&mut p).unwrap();
+    assert_eq!(p.to_string(), text);
+    let input = TensorData::new(vec![1f32, -2., 3., -2., 5., -2.], [3, 2]);
+    // 9 + sum((x - 4.5)^2), -6 + sum((x + 3)^2).
+    assert_eq!(crate::lower::run_on_device(p, [input]), [23.75, -3.]);
 }

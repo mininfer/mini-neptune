@@ -6,7 +6,7 @@ _Static_assert(LEAN_VERSION_MAJOR == 4 && LEAN_VERSION_MINOR == 36 && LEAN_VERSI
                "NeptuneCAS requires the Lean 4.36.0 ABI");
 
 extern lean_obj_res NEPTUNE_CAS_INIT(uint8_t builtin);
-extern lean_obj_res neptune_cas_solve_v1(lean_obj_arg req);
+extern lean_obj_res neptune_cas_solve_v4(lean_obj_arg req);
 extern void lean_initialize_thread(void);
 extern void lean_finalize_thread(void);
 
@@ -51,7 +51,7 @@ void neptune_cas_call(const uint8_t *req, size_t len, void *ctx, copy_response c
 
     // @[export] consumes this reference, even if the source uses a suppressed @&.
     // In particular, the result may be the very same reference as the input.
-    lean_obj_res out = neptune_cas_solve_v1(input);
+    lean_obj_res out = neptune_cas_solve_v4(input);
     if (!lean_is_scalar(out) && lean_is_sarray(out) && lean_sarray_elem_size(out) == 1) {
         size_t size = lean_sarray_size(out);
         if (size <= MAX_RESPONSE_BYTES) copy(ctx, lean_sarray_cptr(out), size);

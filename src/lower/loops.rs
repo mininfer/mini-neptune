@@ -37,6 +37,91 @@ pub(super) struct Loops {
     pub(super) inputs: Vec<Operand>,
     pub(super) inits: Vec<Operand>,
     pub(super) body: Option<Ptr<BasicBlock>>,
+    singleton: Option<Ptr<BasicBlock>>,
+    finish: Option<RowFinish>,
+}
+
+#[derive(Clone)]
+struct RowFinish {
+    body: Ptr<BasicBlock>,
+    axes: Vec<Option<usize>>,
+}
+
+impl RowFinish {
+    fn infer(fold: &Loops, map: &Loops) -> Option<Self> {
+        let [out] = map.inits.as_slice() else {
+            return None;
+        };
+        if fold.singleton.is_none()
+            || !map.reduced.is_empty()
+            || map.range_guard.is_some()
+            || out.source != Source::Empty
+            || out.dtype != burn_std::DType::F32
+            || !out
+                .axes
+                .iter()
+                .copied()
+                .eq((0..map.extents.len()).map(Some))
+            || map.inputs.len() != fold.inits.len()
+        {
+            return None;
+        }
+        // Read the whole state tuple at a single row, allowing keepdim axes.
+        let access = &map.inputs.first()?.axes;
+        if access.len() != fold.parallel.len()
+            || map
+                .inputs
+                .iter()
+                .enumerate()
+                .any(|(i, v)| v.axes != *access || v.source != Source::Buffer(i))
+        {
+            return None;
+        }
+        let mut axes = vec![None; map.extents.len()];
+        for (&axis, &index) in fold.parallel.iter().zip(access) {
+            let i = index?;
+            if axes[i].replace(axis).is_some() || map.extents[i] != fold.extents[axis] {
+                return None;
+            }
+        }
+        if axes
+            .iter()
+            .zip(&map.extents)
+            .any(|(a, &n)| a.is_none() && n != 1)
+        {
+            return None;
+        }
+        Some(Self {
+            body: map.body?,
+            axes,
+        })
+    }
+}
+
+impl super::Dispatch {
+    /// Only called for the final output, with no subsequent state users.
+    pub(super) fn fuse_row_finish(&mut self, next: &Self) -> bool {
+        if self.outputs != next.inputs
+            || self.reuse_input.is_some()
+            || next.reuse_input.is_some()
+            || !matches!(self.schedule, super::Schedule::Scalar)
+            || !matches!(next.schedule, super::Schedule::Scalar)
+        {
+            return false;
+        }
+        let Some(finish) = RowFinish::infer(&self.loops, &next.loops) else {
+            return false;
+        };
+        std::sync::Arc::make_mut(&mut self.loops).finish = Some(finish);
+        self.outputs.clone_from(&next.outputs);
+        self.types.truncate(self.inputs.len());
+        self.types.push(next.types[next.inputs.len()]);
+        self.id = self
+            .id
+            .clone()
+            .with_info(("row-finish", self.id.clone(), next.id.clone()));
+        true
+    }
 }
 
 pub(super) fn tensor_shape(p: &LinalgIr, value: Value) -> Option<Vec<usize>> {
@@ -73,6 +158,8 @@ impl Loops {
         let parallel: Vec<_> = (0..shape.len()).collect();
         Self {
             range_guard: None,
+            singleton: None,
+            finish: None,
             extents: shape.to_vec(),
             inits: vec![Operand {
                 source,
@@ -84,6 +171,25 @@ impl Loops {
             inputs: vec![],
             body: None,
         }
+    }
+
+    pub(super) fn inline_singleton(&mut self, lift: Self, slots: &[usize]) -> Option<()> {
+        if !lift.reduced.is_empty()
+            || self.reduced.is_empty()
+            || self.extents != lift.extents
+            || lift.inits.iter().any(|op| op.source != Source::Empty)
+            || slots.len() != self.inits.len()
+            || !self
+                .inputs
+                .iter()
+                .map(|v| v.source)
+                .eq(slots.iter().copied().map(Source::Buffer))
+        {
+            return None;
+        }
+        self.singleton = Some(lift.body?);
+        self.inputs = lift.inputs;
+        Some(())
     }
 
     pub(super) fn work(&self) -> u128 {
@@ -221,6 +327,8 @@ impl Loops {
         }
         Some(Self {
             range_guard: None,
+            singleton: None,
+            finish: None,
             extents,
             parallel,
             reduced,
@@ -376,7 +484,18 @@ impl Loops {
         ins: &[GpuValue],
         outs: &[(GpuValue, usize)],
     ) -> Option<()> {
-        let values = self.evaluate_point(p, c, coords, ins)?;
+        let mut values = self.evaluate_point(p, c, coords, ins)?;
+        if let Some(finish) = &self.finish {
+            let &[(out, binding)] = outs else { return None };
+            values.push(c.literal(Literal {
+                dtype: burn_std::DType::F32,
+                bits: 0,
+            }));
+            let result = scalar::emit(&p.ctx, finish.body, &values, c)?;
+            let off = Self::offset(c, coords, &finish.axes, binding);
+            c.store_at(out, off, result[0]);
+            return Some(());
+        }
         for ((&(out, binding), init), val) in outs.iter().zip(&self.inits).zip(values) {
             let off = Self::offset(c, coords, &init.axes, binding);
             c.store_at(out, off, val);
@@ -427,6 +546,16 @@ impl Loops {
                         .iter()
                         .map(|op| self.read(b, op, coords, ins))
                         .collect();
+                    if let Some(lift) = self.singleton {
+                        // The singleton map has unused tensor.empty destinations.
+                        args.extend(self.inits.iter().map(|v| {
+                            b.literal(Literal {
+                                dtype: v.dtype,
+                                bits: 0,
+                            })
+                        }));
+                        args = scalar::emit(&p.ctx, lift, &args, b)?;
+                    }
                     args.extend(vars.iter().map(|&v| b.load(v)));
                     let next = scalar::emit_with_rounding(&p.ctx, *body, &args, b, true)?;
                     for (&v, w) in vars.iter().zip(next) {

@@ -1,11 +1,17 @@
 name = "neptune_cas"
 version = "0.1.0"
-defaultTargets = ["NeptuneCAS", "NeptuneCASTests"]
+defaultTargets = ["NeptuneCAS"]
+
+# Invalidate the audit when a new source has not yet been imported.
+[[input_dir]]
+name = "solverSources"
+path = "Solver"
+
+[[input_dir]]
+name = "definitionSources"
+path = "Define"
 
 [[lean_lib]]
 name = "NeptuneCAS"
-globs = ["NeptuneCAS", "Define.+", "Solver.+", "Verification.+", "Runtime.+"]
-
-[[lean_lib]]
-name = "NeptuneCASTests"
-globs = ["Tests.+"]
+globs = ["NeptuneCAS", "Define.Fold", "Solver.+", "Audit"]
+needs = ["solverSources", "definitionSources"]

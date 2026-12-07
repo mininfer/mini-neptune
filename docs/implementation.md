@@ -28,29 +28,13 @@ The lowerer verifies the function, composes eligible elementwise operations into
 
 ## NeptuneCAS
 
-NeptuneCAS is a Lean library embedded behind a Rust interface. Rust extracts a `RepairProblem` from a candidate Linalg reduction. The problem contains the scalar expression, reducer kind, variable roles, and the domain and producer facts the caller supplies. Rust encodes the request, calls the native bridge, and decodes the reply before it decides whether to rewrite the graph. [Request types](../crates/neptune-cas/src/define.rs#L179) · [Rust entry](../crates/neptune-cas/src/lib.rs)
+NeptuneCAS accepts a [FoldProblem](../crates/neptune-cas/src/define.rs) containing an ordered graph of reductions over the same rows and a list of requested outputs. Each fold has three expression vectors. They initialize one row, merge two nonempty blocks, and read out the result. The [Rust entry](../crates/neptune-cas/src/lib.rs) returns one closed fold or a rejection.
 
-| Layer | Responsibility |
-| --- | --- |
-| [Define](../crates/neptune-cas/lean/Define/All.lean) | Defines expressions, candidate types, domains, and the semantics of block statistics. |
-| [Solver](../crates/neptune-cas/lean/Solver/All.lean) | Proposes a scalar recipe or drafts an auxiliary-statistic candidate. |
-| [Verification](../crates/neptune-cas/lean/Verification/All.lean) | Checks candidate equivalence and preconditions, and proves refinement for accepted plans. |
-| [Runtime](../crates/neptune-cas/lean/Runtime/Pipeline.lean) | Calls the solver and verifier in order, then encodes the accepted result or rejection for Rust. |
+[Define](../crates/neptune-cas/lean/Define/Fold.lean) specifies execution and the type `Solution p`. A successful Lean result contains the plan and proofs of closure, equivalence to the input graph, associativity and commutativity. [Solver](../crates/neptune-cas/lean/Solver/Graph.lean) composes proofs as it extends the processed prefix. A rule can also construct a complete solution directly, as in [constant factoring](../crates/neptune-cas/lean/Solver/Scalar.lean).
 
-Solver and Verification each depend on Define. Pipeline calls the solver and passes its candidate value to the verifier. Keep this dependency direction when adding rules or checks. [Pipeline](../crates/neptune-cas/lean/Runtime/Pipeline.lean)
+The `Solution.reordered` theorem relates the original graph and the returned plan across different nonempty reduction trees when their leaves agree up to permutation, including multiplicities. This guarantee uses exact arithmetic. The optimizer separately checks the index maps, initialization, count representation and supported floating-point operations. The [v4 entry](../crates/neptune-cas/lean/NeptuneCAS.lean) sends only the executable plan to Rust.
 
-The pipeline first tries a scalar repair. For a sum consumer it can also try an auxiliary candidate. The verifier can accept a repair, request a missing statistic, or reject the problem. The Rust optimizer still checks the result against the specific Linalg operation and its floating-point constraints. The connected weighted-centering rule checks the source and the representable range of its statistics before writing a new reduction. [Candidate admission](../crates/neptune-cas/lean/Verification/Plan.lean) · [Weighted-centering device test](../tests/normalization.rs)
-
-```mermaid
-flowchart TD
-    problem["RepairProblem from Rust"] --> solver["Lean Solver proposes a candidate"]
-    solver --> verify["Lean Verification checks the candidate"]
-    verify -->|Rust supplies a requested statistic| problem
-    verify -->|Verified repair| admit{"Do the Linalg and floating-point checks pass?"}
-    verify -->|Rejected| skip["Skip this rewrite"]
-    admit -->|No| skip
-    admit -->|Yes| rewrite["Rewrite the Linalg reduction"]
-```
+For variance, the fused state holds the original sum, the block center and the sum of squared deviations. [Linalg lowering](../src/linalg/neptune_opt.rs) adds a shared count and skips empty partitions. [CubeCL lowering](../src/lower/loops.rs) can inline both initialization and a row-local readout into the reduction kernel.
 
 ### Native build
 
@@ -60,4 +44,4 @@ The native build targets Apple Silicon macOS and glibc Linux on arm64 or x86-64.
 elan toolchain install leanprover/lean4:v4.36.0
 ```
 
-Cargo builds a static archive from the FFI entry and its transitive imports. The C bridge initializes the Lean runtime and passes each request and reply across the Rust boundary. [Cargo build](../crates/neptune-cas/build.rs) · [C bridge](../crates/neptune-cas/lean/Runtime/bridge.c)
+[Build-time audit](../crates/neptune-cas/lean/Audit.lean) enforces the axiom allowlist in both Lake and Cargo. Cargo builds a static archive from the FFI entry and its transitive imports. The C bridge initializes the Lean runtime and passes each request and reply across the Rust boundary. [Cargo build](../crates/neptune-cas/build.rs) · [C bridge](../crates/neptune-cas/src/bridge.c)

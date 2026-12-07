@@ -144,7 +144,7 @@ fn rounded_cutoff_partition(dev: &Device, strict: bool) -> Output {
 fn rounded_cutoff_reaches_the_repair_solver() {
     use neptune_cas::{CoreExpr as E, VarRole};
     let z = E::Role(VarRole::ElemInput(0));
-    let m = E::Role(VarRole::StateOld(0));
+    let m = E::Role(VarRole::Producer(0, 0));
     let cutoff = E::Add(m.clone().into(), E::from_f64(-0.75).unwrap().into());
     let weight = E::Exp(E::Sub(z.clone().into(), m.into()).into());
 
@@ -166,14 +166,13 @@ fn rounded_cutoff_reaches_the_repair_solver() {
         let log = String::from_utf8_lossy(&worker.stderr);
         assert!(worker.status.success(), "{log}");
         let source = E::Select(pred.into(), E::Lit(0, 0).into(), weight.clone().into());
-        let expected = format!("elem_expr: {source:?},");
+        let expected = format!("singleton: [{source:?}]");
         assert!(
-            log.lines().any(
-                |line| line.starts_with("[NeptuneCAS] UnsupportedExpression: ")
-                    && line.contains("consumer_monoid: Sum, producer_monoids: [Max]")
-                    && line.contains("verified_max_samples: [(0, 0)]")
-                    && line.contains(&expected)
-            ),
+            log.lines().any(|line| line
+                .starts_with("[NeptuneCAS] NonSeparableExpression: FoldProblem")
+                && line.contains("merge: [Max(Role(Left(0)), Role(Right(0)))]")
+                && line.contains("merge: [Add(Role(Left(0)), Role(Right(0)))]")
+                && line.contains(&expected)),
             "{variant}: {log}"
         );
     }

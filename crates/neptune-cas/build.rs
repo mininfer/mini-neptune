@@ -87,7 +87,7 @@ fn copy_lean_modules(src: &Path, dst: &Path) {
 
 fn stage_lean_sources(dst: &Path) {
     let src = Path::new("lean");
-    for layer in ["Define", "Solver", "Verification", "Runtime"] {
+    for layer in ["Define", "Solver"] {
         let path = src.join(layer);
         let staged = dst.join(layer);
         println!("cargo:rerun-if-changed={}", path.display());
@@ -102,6 +102,7 @@ fn stage_lean_sources(dst: &Path) {
         "lean-toolchain",
         "lake-manifest.json",
         "NeptuneCAS.lean",
+        "Audit.lean",
     ] {
         let path = src.join(file);
         println!("cargo:rerun-if-changed={}", path.display());
@@ -109,7 +110,7 @@ fn stage_lean_sources(dst: &Path) {
     }
 }
 
-fn find_safeguard_initializer(archive: &Path) -> String {
+fn find_initializer(archive: &Path) -> String {
     let out = Command::new("nm")
         .args(["-g", "-P"])
         .arg(archive)
@@ -123,16 +124,13 @@ fn find_safeguard_initializer(archive: &Path) -> String {
             let symbol = fields.next()?;
             let kind = fields.next()?;
             let symbol = symbol.strip_prefix('_').unwrap_or(symbol);
-            (kind == "T" && symbol.starts_with(prefix) && symbol.ends_with("_Runtime_SafeguardFFI"))
+            (kind == "T" && symbol.starts_with(prefix) && symbol.ends_with("_NeptuneCAS"))
                 .then(|| symbol.to_owned())
         }) {
             return sym;
         }
     }
-    panic!(
-        "missing Runtime.SafeguardFFI initializer in {}",
-        archive.display()
-    );
+    panic!("missing NeptuneCAS initializer in {}", archive.display());
 }
 
 fn link_or_copy(src: &Path, dst: &Path) {
@@ -217,6 +215,26 @@ fn query_lake(
     String::from_utf8(out.stdout).expect("read Lake query output")
 }
 
+/// Run the same elaboration-time checks as Lake against the exact modules
+/// used to build the archive. Lean reports a failed check as a command error.
+fn audit_solver(prefix: &Path, stage: &Path) {
+    let audit = fs::File::open(stage.join("Audit.lean")).expect("open Lean solver audit");
+    let out = Command::new(prefix.join("bin/lean"))
+        .args(["--stdin", "-DwarningAsError=true"])
+        .current_dir(stage)
+        .env("LEAN_SYSROOT", prefix)
+        .env("LEAN_PATH", stage.join(".lake/build/lib/lean"))
+        .stdin(audit)
+        .output()
+        .expect("run Lean solver audit");
+    assert!(
+        out.status.success(),
+        "NeptuneCAS proof audit failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let host = env::var("HOST").unwrap();
@@ -243,7 +261,7 @@ fn main() {
     }
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let stage_dir = out_dir.join("lean-package");
+    let stage_dir = out_dir.join("lean-solution");
     stage_lean_sources(&stage_dir);
 
     // The developer build discovers all modules. Archive only the FFI entry and its imports.
@@ -273,9 +291,10 @@ fn main() {
         "NeptuneCAS:static",
     );
     let cas_archive = fs::canonicalize(archive_path.trim()).expect("locate libNeptuneCAS.a");
-    let init_sym = find_safeguard_initializer(&cas_archive);
+    audit_solver(&prefix, &stage_dir);
+    let init_sym = find_initializer(&cas_archive);
 
-    let bridge_source = "lean/Runtime/bridge.c";
+    let bridge_source = "src/bridge.c";
     println!("cargo:rerun-if-changed={bridge_source}");
     let mut bridge = cc::Build::new();
     bridge

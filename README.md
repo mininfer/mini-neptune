@@ -5,6 +5,7 @@ We are trying to reproduce [Neptune](https://arxiv.org/abs/2510.08726v2) on [Bur
 ## Documentation
 
 - [Theory: break and repair](docs/theory.md)
+- [NeptuneCAS](crates/neptune-cas/readme.md)
 - [Architecture, Compiler Pipeline & NeptuneCAS](docs/implementation.md)
 - [Correctness & Evaluation](docs/evaluation.md)
 - [MiniMax H3 & Benchmarks](https://github.com/mininfer/minimax-h3)
@@ -33,6 +34,7 @@ let probabilities = burn::tensor::activation::softmax(input, 1);
 ```sh
 # From the mini-neptune checkout (WGPU by default)
 cargo test --locked --workspace --lib                   # Library tests
+cargo test --locked -p neptune-cas --test solve          # Fold outputs vs. the source formulas
 cargo test --locked --test matrix softmax::rows::parity  # Row-wise Softmax vs. Burn
 
 # Native Metal

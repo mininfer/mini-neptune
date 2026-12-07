@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "Typed interface to Neptune's Lean algebraic repair solver"
+description = "Typed interface to Neptune's Lean fold graph solver"
 
 [build-dependencies]
 cc = "1"

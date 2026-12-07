@@ -1,17 +1,16 @@
 //! Discover and rewrite coupled reductions in native Linalg IR.
 
 use super::{LinalgIr, invalid, utils::dims_map};
-use neptune_cas::{
-    CoreExpr, MonoidKind, RepairPlan, RepairProblem, SafeGuardKind, ValueDomain, VarRole,
-    VerifiedRepairKind, solve_or_plan_repair,
-};
+use neptune_cas::{CoreExpr, FoldPlan, FoldProblem, VarRole, solve};
 use pliron_linalg::{
     Result,
     attributes::IteratorType,
     ops::{FillOp, GenericOp, ReduceOp, YieldOp},
     pliron::{
         basic_block::BasicBlock,
+        builtin::attributes::UnitAttr,
         context::{Context, Ptr},
+        ident,
         linked_list::ContainsLinkedList,
         op::Op,
         operation::Operation,
@@ -43,7 +42,10 @@ pub fn neptune_optimize(p: &mut LinalgIr) -> Result<()> {
         for candidate in reduction_candidates(p) {
             let reduction = match rewrite_online_sum(p, &candidate)? {
                 Some(r) => Some(r),
-                None => rewrite_weighted_sum(p, &candidate)?,
+                None => match rewrite_weighted_sum(p, &candidate)? {
+                    Some(r) => Some(r),
+                    None => rewrite_sums(p, &candidate)?,
+                },
             };
             if reduction.is_some() {
                 changed = true;
@@ -214,6 +216,27 @@ fn reducer_input<O: Op>(ctx: &Context, v: Value, identity: f32, axis: i64) -> Op
     .then_some(input)
 }
 
+fn sum_fold(source: CoreExpr) -> FoldPlan {
+    let left = CoreExpr::Role(VarRole::Left(0));
+    let right = CoreExpr::Role(VarRole::Right(0));
+    FoldPlan {
+        singleton: vec![source],
+        merge: vec![CoreExpr::Add(left.clone().into(), right.into())],
+        finish: vec![left],
+    }
+}
+
+fn pair_problem(first: FoldPlan, source: CoreExpr) -> FoldProblem {
+    FoldProblem {
+        folds: vec![first, sum_fold(source)],
+        outputs: vec![
+            CoreExpr::Role(VarRole::Producer(0, 0)),
+            CoreExpr::Role(VarRole::Producer(1, 0)),
+        ],
+        domains: vec![],
+    }
+}
+
 struct MaxSum {
     sample: Value,
     sum: Value,
@@ -223,7 +246,7 @@ struct MaxSum {
 
 /// Bind a sum contribution to its input sample and the maximum of that same
 /// sample at the projected consumer coordinates. Preserve the source scalar tree.
-fn max_sum_problem(p: &LinalgIr, pair: &Candidate) -> Option<(MaxSum, RepairProblem)> {
+fn max_sum_problem(p: &LinalgIr, pair: &Candidate) -> Option<(MaxSum, FoldProblem)> {
     let ctx = &p.ctx;
     let sum = pair.consumer.get_operation().deref(ctx).get_result(0);
     let [axis] = pair.consumer.dimensions(ctx).try_into().ok()?;
@@ -257,20 +280,18 @@ fn max_sum_problem(p: &LinalgIr, pair: &Candidate) -> Option<(MaxSum, RepairProb
             (
                 pair.producer,
                 (0..shape.len()).filter(|&d| d != axis).collect(),
-                VarRole::StateOld(0),
+                VarRole::Producer(0, 0),
             ),
         ],
     )?;
-    let mut problem = RepairProblem::new(MonoidKind::Sum, vec![MonoidKind::Max], source);
-    problem.declare_role(VarRole::ElemInput(0), ValueDomain::default());
-    problem.declare_role(
-        VarRole::StateOld(0),
-        ValueDomain {
-            monotonic_non_decreasing: true,
-            ..Default::default()
-        },
-    );
-    problem.mark_verified_max_sample(0, 0);
+    let left = CoreExpr::Role(VarRole::Left(0));
+    let right = CoreExpr::Role(VarRole::Right(0));
+    let maximum = FoldPlan {
+        singleton: vec![CoreExpr::Role(VarRole::ElemInput(0))],
+        merge: vec![CoreExpr::Max(left.clone().into(), right.into())],
+        finish: vec![left],
+    };
+    let problem = pair_problem(maximum, source);
     Some((
         MaxSum {
             sample,
@@ -286,19 +307,14 @@ fn max_sum_problem(p: &LinalgIr, pair: &Candidate) -> Option<(MaxSum, RepairProb
 /// have the evaluation order supported by this rewrite.
 fn exponential_repair(p: &LinalgIr, pair: &Candidate) -> Option<(MaxSum, f32, ScalarRepair)> {
     let (reduction, problem) = max_sum_problem(p, pair)?;
-    let RepairPlan::Solved {
-        repair, safeguards, ..
-    } = solve_or_plan_repair(&problem).ok()?
-    else {
-        return None;
-    };
+    let plan = solve(&problem).ok()?;
     let exponential = CoreExpr::Exp(Box::new(CoreExpr::Sub(
         CoreExpr::Role(VarRole::ElemInput(0)).into(),
-        CoreExpr::Role(VarRole::StateOld(0)).into(),
+        CoreExpr::Role(VarRole::Producer(0, 0)).into(),
     )));
     // Small, positive binary scales keep singleton and row masses finite and
     // introduce no rounding on normal exponentials. Zero changes the behavior at infinity.
-    let weight = match &problem.elem_expr {
+    let weight = match &problem.folds[1].singleton[0] {
         e if *e == exponential => 1.,
         CoreExpr::Mul(a, b) => {
             let c = if **a == exponential {
@@ -315,39 +331,26 @@ fn exponential_repair(p: &LinalgIr, pair: &Candidate) -> Option<(MaxSum, f32, Sc
         }
         _ => return None,
     };
-    if !safeguards.iter().all(|guard| {
-        matches!(
-            guard,
-            SafeGuardKind::ZeroDiffWhenEqual { state_idx: 0 }
-                | SafeGuardKind::ZeroElemAtAbsorbingIdentity { state_idx: 0 }
-        )
-    }) {
-        return None;
-    }
-    // Inspect the evaluated FP32 operations too. A real-equivalent ratio of
-    // separate exponentials could overflow for large finite logits.
-    let CoreExpr::Mul(a, b) = &repair else {
+    // The masked-infinity specialization can implement only this precise
+    // merge. In particular a ratio of separately exponentiated logits may overflow.
+    use CoreExpr::{Add, Exp, Mul, Role, Sub};
+    use VarRole::{Left, Right};
+    let [maximum, Add(left, right)] = plan.merge.as_slice() else {
         return None;
     };
-    let adjustment = CoreExpr::Exp(
-        CoreExpr::Sub(
-            CoreExpr::Role(VarRole::StateOld(0)).into(),
-            CoreExpr::Role(VarRole::StateNew(0)).into(),
-        )
-        .into(),
-    );
-    let acc = CoreExpr::Role(VarRole::Accumulator);
-    if !((**a == acc && **b == adjustment) || (**b == acc && **a == adjustment)) {
+    if maximum != &problem.folds[0].merge[0] || plan.finish != [Role(Left(0)), Role(Left(1))] {
         return None;
     }
-    let h = ScalarRepair::compile(
-        &repair,
-        &[
-            VarRole::Accumulator,
-            VarRole::StateOld(0),
-            VarRole::StateNew(0),
-        ],
-    )?;
+    let contribution = |center, mass| {
+        Mul(
+            Role(mass).into(),
+            Exp(Sub(Role(center).into(), maximum.clone().into()).into()).into(),
+        )
+    };
+    if **left != contribution(Left(0), Left(1)) || **right != contribution(Right(0), Right(1)) {
+        return None;
+    }
+    let h = ScalarRepair::compile(left, &[Left(1), Left(0), Right(0)])?;
     Some((reduction, weight, h))
 }
 
@@ -409,13 +412,13 @@ fn rewrite_online_sum(p: &mut LinalgIr, pair: &Candidate) -> Result<Option<Reduc
             let m = scalar!(ctx, b, MaximumFOp, left_m, right_m);
             // At the same maximum the repair is the identity. In particular
             // an empty -inf state must not evaluate (-inf)-(-inf) as its mass.
-            let adjust = |ctx: &mut Context, old_s, old_m| {
-                let corrected = repair.emit(ctx, b, &[old_s, old_m, m]);
+            let adjust = |ctx: &mut Context, old_s, old_m, other_m| {
+                let corrected = repair.emit(ctx, b, &[old_s, old_m, other_m]);
                 let same = scalar!(ctx, b, CmpFOp, CmpFPredicate::Oeq, old_m, m);
                 scalar!(ctx, b, SelectOp, same, old_s, corrected)
             };
-            let l = adjust(ctx, left_s, left_m);
-            let r = adjust(ctx, right_s, right_m);
+            let l = adjust(ctx, left_s, left_m, right_m);
+            let r = adjust(ctx, right_s, right_m, left_m);
             let raw = scalar!(ctx, b, AddFOp, l, r);
             if finite_floor {
                 return Ok(vec![m, raw]);
@@ -469,13 +472,6 @@ fn rewrite_online_sum(p: &mut LinalgIr, pair: &Candidate) -> Result<Option<Reduc
 
     Ok(Some(reduction))
 }
-
-const WEIGHTED_REPAIR_ROLES: [VarRole; 4] = [
-    VarRole::Accumulator,
-    VarRole::StateOld(0),
-    VarRole::StateNew(0),
-    VarRole::StateOld(1),
-];
 
 /// All represented numbers are multiples of 2^step with an integer coefficient
 /// bounded by units. The checks keep every nonzero intermediate normal and exact in f32.
@@ -577,38 +573,35 @@ fn choices(ctx: &Context, v: Value) -> Option<(Grid, u64)> {
     Some((grid, a.abs_diff(b)))
 }
 
-fn exact_domain(ctx: &Context, x: Value, q: Value, n: u64) -> Option<[Grid; 4]> {
-    if n == 0 || n > 1 << 24 {
-        return None;
-    }
-    let (x, spacing) = choices(ctx, x)?;
-    let (q, _) = choices(ctx, q)?;
-    x.scale(n)?;
-    let total_q = q.scale(n)?;
-    // For x_i in {a,b}, mean = a + k*(b-a)/n. Its denominator is a power
-    // of two when the odd part of n divides the spacing in x's integer units.
-    let twos = n.trailing_zeros();
-    if spacing % (n >> twos) != 0 {
-        return None;
-    }
-    let mean = Grid::exact(x.units << twos, x.step - twos as i32)?;
-    x.add(mean)?.mul(q)?.scale(n)?; // Every partial sum in the original U.
-    let raw = x.mul(q)?.scale(n)?; // Every partial sum at center zero.
-    Some([raw, Grid::exact(0, 0)?, mean, total_q])
+/// All possible block lengths, including intermediate merges, must fit the f32 slot.
+fn exact_block_count(n: u64) -> bool {
+    (1..=1 << f32::MANTISSA_DIGITS).contains(&n)
 }
 
-/// Check the actual expression supplied by Lean, including its grouping.
-fn exact_repair(e: &CoreExpr, bounds: &[Grid; 4]) -> Option<Grid> {
+/// Track the actual operations in the source and in the checked translation.
+/// A full sum of n values from {a,b} is n*a + k*(b-a). For division by a
+/// literal, the odd part must divide both the endpoint and the spacing.
+fn exact_expr(e: &CoreExpr, roles: &[(VarRole, Grid)], spacing: u64) -> Option<Grid> {
     use CoreExpr::*;
+    let bound = |e| exact_expr(e, roles, spacing);
     match e {
-        Role(role) => WEIGHTED_REPAIR_ROLES
-            .iter()
-            .position(|r| r == role)
-            .map(|i| bounds[i]),
+        Role(role) => roles.iter().find(|(r, _)| r == role).map(|(_, g)| *g),
         Lit(m, e) => Grid::exact(m.unsigned_abs(), *e),
-        Neg(v) => exact_repair(v, bounds),
-        Add(a, b) | Sub(a, b) => exact_repair(a, bounds)?.add(exact_repair(b, bounds)?),
-        Mul(a, b) => exact_repair(a, bounds)?.mul(exact_repair(b, bounds)?),
+        Neg(v) => bound(v),
+        Add(a, b) | Sub(a, b) => bound(a)?.add(bound(b)?),
+        Mul(a, b) => bound(a)?.mul(bound(b)?),
+        Div(a, b) if matches!(**a, Role(VarRole::Producer(0, 0) | VarRole::Left(0))) => {
+            let Lit(m, e) = **b else { return None };
+            let odd = m.unsigned_abs();
+            let sum = bound(a)?;
+            if !(b.literal_f64()? as f32).is_normal()
+                || sum.units % odd != 0
+                || (sum.units != 0 && spacing % odd != 0)
+            {
+                return None;
+            }
+            Grid::exact(sum.units / odd, sum.step.checked_sub(e)?)
+        }
         _ => None,
     }
 }
@@ -616,11 +609,10 @@ fn exact_repair(e: &CoreExpr, bounds: &[Grid; 4]) -> Option<Grid> {
 struct WeightedSum {
     x: Value,
     q: Value,
-    mean: Value,
     total_q: Option<Value>,
     shape: Vec<i64>,
     axis: usize,
-    repair: ScalarRepair,
+    readout: ScalarRepair,
 }
 
 fn match_weighted_sum(p: &LinalgIr, pair: &Candidate) -> Option<WeightedSum> {
@@ -638,68 +630,78 @@ fn match_weighted_sum(p: &LinalgIr, pair: &Candidate) -> Option<WeightedSum> {
     let rank = shape.len();
     let id: Vec<_> = (0..rank).collect();
     let row: Vec<_> = (0..rank).filter(|&i| i != axis).collect();
-    // The producer mean and sample weights can feed one Generic or a chain
-    // of Generics. Their indexing maps and scalar operations are checked by extract.
+    if !exact_block_count(n) {
+        return None;
+    }
+    let (sample_grid, spacing) = choices(ctx, x)?;
+    let total_x = sample_grid.scale(n)?;
+    let zero = Grid::exact(0, 0)?;
+    let producer = VarRole::Producer(0, 0);
+    let sample = VarRole::ElemInput(0);
+    let weight = VarRole::ElemInput(1);
+    // Bind the actual Sum result. The extractor follows any intervening Generic
+    // operations, retaining their original arithmetic and indexing maps.
     let mut work = vec![term];
     let mut seen = FxHashSet::default();
-    let mut reachable = Vec::new();
-    while let Some(v) = work.pop() {
+    let (q, source, raw, total_weight) = loop {
+        let v = work.pop()?;
         if v == x || v == pair.producer || !seen.insert(v) {
             continue;
         }
         if seen.len() > 256 {
             return None;
         }
-        reachable.push(v);
         if let Some(generic) = defining::<GenericOp>(ctx, v) {
             work.extend(generic.inputs(ctx).ok()?);
         }
-    }
-    let producer = VarRole::StateOld(0);
-    let sample = VarRole::ElemInput(0);
-    let weight = VarRole::ElemInput(1);
-    let mean_expr = CoreExpr::Div(
-        CoreExpr::Role(producer).into(),
-        CoreExpr::from_f64(f64::from(n as f32))?.into(),
-    );
-    let centered = CoreExpr::Sub(
-        CoreExpr::Role(sample).into(),
-        CoreExpr::Role(producer).into(),
-    );
-    let q_expr = CoreExpr::Role(weight);
-    let (q, mean, source, bounds) = reachable.iter().copied().find_map(|mean| {
-        if mean.get_type(ctx) != pair.producer.get_type(ctx)
-            || extract_scalar_expr(
-                p,
-                mean,
-                rank - 1,
-                &[(pair.producer, (0..rank - 1).collect(), producer)],
-            )? != mean_expr
-        {
-            return None;
+        if v.get_type(ctx) != x.get_type(ctx) {
+            continue;
         }
-        reachable.iter().copied().find_map(|q| {
-            if q.get_type(ctx) != x.get_type(ctx) {
-                return None;
-            }
-            let bounds = exact_domain(ctx, x, q, n)?;
-            let source = extract_scalar_expr(
-                p,
-                term,
-                rank,
-                &[
-                    (x, id.clone(), sample),
-                    (q, id.clone(), weight),
-                    (mean, row.clone(), producer),
-                ],
-            )?;
-            let CoreExpr::Mul(a, b) = &source else {
-                return None;
-            };
-            ((**a == centered && **b == q_expr) || (**a == q_expr && **b == centered))
-                .then_some((q, mean, source, bounds))
-        })
-    })?;
+        let Some((q_grid, _)) = choices(ctx, v) else {
+            continue;
+        };
+        let Some(source) = extract_scalar_expr(
+            p,
+            term,
+            rank,
+            &[
+                (x, id.clone(), sample),
+                (v, id.clone(), weight),
+                (pair.producer, row.clone(), producer),
+            ],
+        ) else {
+            continue;
+        };
+        let CoreExpr::Mul(a, b) = &source else {
+            continue;
+        };
+        let centered = if **a == CoreExpr::Role(weight) {
+            b
+        } else if **b == CoreExpr::Role(weight) {
+            a
+        } else {
+            continue;
+        };
+        let CoreExpr::Sub(value, shift) = centered.as_ref() else {
+            continue;
+        };
+        if **value != CoreExpr::Role(sample) {
+            continue;
+        }
+        // At target S'=0 the source must reduce to q*x. Check both the
+        // original source and this zero-shift sum for exact FP32 evaluation.
+        if exact_expr(shift, &[(producer, zero)], spacing)?.units != 0 {
+            continue;
+        }
+        let center = exact_expr(shift, &[(producer, total_x)], spacing)?;
+        sample_grid.add(center)?.mul(q_grid)?.scale(n)?;
+        break (
+            v,
+            source,
+            sample_grid.mul(q_grid)?.scale(n)?,
+            q_grid.scale(n)?,
+        );
+    };
     let total_q = p
         .block
         .deref(ctx)
@@ -707,58 +709,52 @@ fn match_weighted_sum(p: &LinalgIr, pair: &Candidate) -> Option<WeightedSum> {
         .filter_map(|op| Operation::get_op::<ReduceOp>(op, ctx))
         .flat_map(|r| r.get_operation().deref(ctx).results().collect::<Vec<_>>())
         .find(|&v| reducer_input::<AddFOp>(ctx, v, 0., axis as i64) == Some(q));
-    let query = |has_q| {
-        let mut monoids = vec![MonoidKind::Mean];
-        if has_q {
-            monoids.push(MonoidKind::Sum);
-        }
-        let mut problem = RepairProblem::new(MonoidKind::Sum, monoids, source.clone());
-        problem.declare_role(sample, ValueDomain::default());
-        problem.declare_role(weight, ValueDomain::default());
-        // Mean evidence guides the auxiliary search. Omit it from the final
-        // proof: the historical center is a free scalar, instantiated at 0.
-        if has_q {
-            problem.mark_verified_sum_term(1, CoreExpr::Role(weight));
-        } else {
-            problem.record_count_bounds(0, n, 1);
-            problem.mark_verified_mean_sample(0, 0);
-        }
-        solve_or_plan_repair(&problem).ok()
-    };
-    if total_q.is_none() {
-        let RepairPlan::NeedsAuxiliary(needs) = query(false)? else {
-            return None;
-        };
-        let [need] = needs.as_slice() else {
-            return None;
-        };
-        if need.tree != CoreExpr::Role(VarRole::ElemInput(1))
-            || need.centered_degree != 0
-            || need.total_degree != 1
-        {
-            return None;
-        }
-    }
-    let RepairPlan::Solved {
-        repair,
-        kind: VerifiedRepairKind::AuxiliaryBasis,
-        safeguards,
-    } = query(true)?
-    else {
+    // Reuse the checked fold's row features. Physical totals are in [x,q,x*q]
+    // order, even when the algebraic expansion places the product first.
+    use CoreExpr::{Add, Mul, Role};
+    use VarRole::{Left, Right};
+    let plan = solve(&pair_problem(sum_fold(Role(sample)), source)).ok()?;
+    let [x0, a, b] = plan.singleton.as_slice() else {
         return None;
     };
-    if !safeguards.is_empty() {
+    let [first, readout] = plan.finish.as_slice() else {
+        return None;
+    };
+    if *x0 != Role(sample)
+        || *first != Role(Left(0))
+        || !plan.merge.iter().enumerate().all(|(i, e)| {
+            let k = i as u16;
+            *e == Add(Role(Left(k)).into(), Role(Right(k)).into())
+        })
+    {
         return None;
     }
-    exact_repair(&repair, &bounds)?;
+    let (q_idx, raw_idx, product) = if *a == Role(weight) {
+        (1, 2, b)
+    } else if *b == Role(weight) {
+        (2, 1, a)
+    } else {
+        return None;
+    };
+    let Mul(v, w) = product else { return None };
+    if !((**v == Role(sample) && **w == Role(weight))
+        || (**w == Role(sample) && **v == Role(weight)))
+    {
+        return None;
+    }
+    let roles = [Left(0), Left(q_idx), Left(raw_idx)];
+    let bounds = roles
+        .into_iter()
+        .zip([total_x, total_weight, raw])
+        .collect::<Vec<_>>();
+    exact_expr(readout, &bounds, spacing)?;
     Some(WeightedSum {
         x,
         q,
-        mean,
         total_q,
         shape,
         axis,
-        repair: ScalarRepair::compile(&repair, &WEIGHTED_REPAIR_ROLES)?,
+        readout: ScalarRepair::compile(readout, &roles)?,
     })
 }
 
@@ -795,28 +791,17 @@ fn rewrite_weighted_sum(p: &mut LinalgIr, pair: &Candidate) -> Result<Option<Red
                 .collect())
         }),
     )?;
-    let n = w.shape[w.axis] as f32;
     let mut row = w.shape;
     row.remove(w.axis);
     let row_map = dims_map(rank - 1, 0..rank - 1);
-    let mean = p.generic(
-        &[totals[0]],
-        vec![row_map.clone()],
-        &row,
-        1,
-        Box::new(|ctx, b, a| {
-            let n = constant(ctx, b, n);
-            Ok(vec![scalar!(ctx, b, DivFOp, a[0], n)])
-        }),
-    )?[0];
     let output = p.generic(
-        &[totals[2], mean, totals[1]],
+        &totals,
         vec![row_map; 3],
         &row,
         1,
         Box::new(|ctx, b, a| {
             let zero = constant(ctx, b, 0.);
-            let u = w.repair.emit(ctx, b, &[a[0], zero, a[1], a[2]]);
+            let u = w.readout.emit(ctx, b, &a[..3]);
             // Original sum starts at +0, including when every product is -0.
             Ok(vec![scalar!(ctx, b, AddFOp, zero, u)])
         }),
@@ -834,21 +819,225 @@ fn rewrite_weighted_sum(p: &mut LinalgIr, pair: &Candidate) -> Result<Option<Red
     }
     let sum = pair.consumer.get_operation().deref(&p.ctx).get_result(0);
     sum.replace_all_uses_with(&p.ctx, &output);
-    // Preserve earlier users (including definitions of x/q). Replace every
-    // dominated operand of the old sums, including a shared Q's epilogue.
-    for &op in &old_ops[pos..] {
+    // A shared epilogue of S can precede q. Move those users behind the
+    // combined reduction unless q itself needs S, in which case retain its inputs.
+    let mut users = FxHashSet::default();
+    for &op in &old_ops[..pos] {
+        if op
+            .deref(&p.ctx)
+            .operands()
+            .any(|v| v == pair.producer || v.defining_op().is_some_and(|def| users.contains(&def)))
+        {
+            users.insert(op);
+        }
+    }
+    if w.q.defining_op().is_some_and(|op| users.contains(&op)) {
+        users.clear();
+    }
+    for (i, &op) in old_ops.iter().enumerate() {
+        if i < pos {
+            if !users.contains(&op) {
+                continue;
+            }
+            op.unlink(&p.ctx);
+            op.insert_before(&p.ctx, anchor);
+        }
         let operands: Vec<_> = op.deref(&p.ctx).operands().collect();
         for (i, v) in operands.into_iter().enumerate() {
             if v == pair.producer {
                 Operation::replace_operand(op, &p.ctx, i, totals[0]);
-            } else if v == w.mean {
-                Operation::replace_operand(op, &p.ctx, i, mean);
             } else if Some(v) == w.total_q {
                 Operation::replace_operand(op, &p.ctx, i, totals[1]);
             }
         }
     }
     Ok(defining::<ReduceOp>(&p.ctx, totals[0]))
+}
+
+/// Linalg expressions for initializing, merging and reading out a checked fold.
+struct FoldBody {
+    singleton: Vec<ScalarRepair>,
+    merge: Vec<ScalarRepair>,
+    finish: Vec<ScalarRepair>,
+}
+
+impl FoldBody {
+    /// Validate every tree and its phase-specific bindings before mutating SSA.
+    fn compile(plan: &FoldPlan, inputs: usize) -> Option<Self> {
+        use VarRole::*;
+        let slots = u16::try_from(plan.singleton.len()).ok()?;
+        if slots == 0 || plan.merge.len() != usize::from(slots) || plan.finish.is_empty() {
+            return None;
+        }
+        let compile = |trees: &[CoreExpr], roles: &[VarRole]| {
+            trees
+                .iter()
+                .map(|e| ScalarRepair::compile(e, roles))
+                .collect::<Option<Vec<_>>>()
+        };
+        let samples = (0..u16::try_from(inputs).ok()?)
+            .map(ElemInput)
+            .collect::<Vec<_>>();
+        let mut roles = (0..slots).map(Left).chain([LeftCount]).collect::<Vec<_>>();
+        let finish = compile(&plan.finish, &roles)?;
+        roles.extend((0..slots).map(Right).chain([RightCount]));
+        Some(Self {
+            singleton: compile(&plan.singleton, &samples)?,
+            merge: compile(&plan.merge, &roles)?,
+            finish,
+        })
+    }
+
+    /// The solver defines merge only on nonempty blocks. The extra physical
+    /// slot tracks their sizes. An empty side returns the other side verbatim.
+    fn combine(&self, ctx: &mut Context, b: Block, args: &[Value]) -> Vec<Value> {
+        let n = self.merge.len();
+        // Linalg supplies input elements first and the running accumulator last.
+        let (right, left) = args.split_at(n + 1);
+        let zero = constant(ctx, b, 0.);
+        let one = constant(ctx, b, 1.);
+        let empty_l = scalar!(ctx, b, CmpFOp, CmpFPredicate::Oeq, left[n], zero);
+        let empty_r = scalar!(ctx, b, CmpFOp, CmpFPredicate::Oeq, right[n], zero);
+        // Select is eager. Supply nonzero counts and avoid subtracting an
+        // arbitrarily large center from a fabricated zero on the first sample.
+        let mut bindings = Vec::with_capacity(args.len());
+        for (a, other, empty) in [(left, right, empty_l), (right, left, empty_r)] {
+            for i in 0..n {
+                bindings.push(scalar!(ctx, b, SelectOp, empty, other[i], a[i]));
+            }
+            bindings.push(scalar!(ctx, b, SelectOp, empty, one, a[n]));
+        }
+        let mut state = Vec::with_capacity(n + 1);
+        for (i, expr) in self.merge.iter().enumerate() {
+            let merged = expr.emit(ctx, b, &bindings);
+            let keep_left = scalar!(ctx, b, SelectOp, empty_r, left[i], merged);
+            state.push(scalar!(ctx, b, SelectOp, empty_l, right[i], keep_left));
+        }
+        state.push(scalar!(ctx, b, AddFOp, left[n], right[n]));
+        state
+    }
+
+    fn emit(
+        &self,
+        p: &mut LinalgIr,
+        inputs: &[Value],
+        shape: &[i64],
+        axis: usize,
+    ) -> Result<(ReduceOp, Vec<Value>)> {
+        let width = self.singleton.len() + 1;
+        let lifted = p.generic(
+            inputs,
+            vec![dims_map(shape.len(), 0..shape.len()); inputs.len()],
+            shape,
+            width,
+            Box::new(|ctx, b, args| {
+                let mut state = self
+                    .singleton
+                    .iter()
+                    .map(|e| e.emit(ctx, b, &args[..inputs.len()]))
+                    .collect::<Vec<_>>();
+                state.push(constant(ctx, b, 1.));
+                Ok(state)
+            }),
+        )?;
+        let state = p.reduce(
+            &lifted,
+            &vec![0.; width],
+            axis,
+            shape,
+            Box::new(|ctx, b, args| Ok(self.combine(ctx, b, &args))),
+        )?;
+        // Keep the singleton and associative merge regions distinct until
+        // dispatch. Ordinary Linalg reductions still execute in source order.
+        let reduction = defining::<ReduceOp>(&p.ctx, state[0]).expect("constructed fold");
+        reduction
+            .get_operation()
+            .deref_mut(&p.ctx)
+            .attributes
+            .set(ident!("neptune_block_merge"), UnitAttr);
+        let mut row = shape.to_vec();
+        row.remove(axis);
+        let output = p.generic(
+            &state,
+            vec![dims_map(row.len(), 0..row.len()); width],
+            &row,
+            self.finish.len(),
+            Box::new(|ctx, b, args| {
+                Ok(self
+                    .finish
+                    .iter()
+                    .map(|e| e.emit(ctx, b, &args[..width]))
+                    .collect())
+            }),
+        )?;
+        Ok((reduction, output))
+    }
+}
+
+/// Import two ordinary sums. The producer's SSA use stays a producer reference,
+/// including inside arithmetic with constants unrelated to the axis extent.
+fn import_sums(
+    p: &LinalgIr,
+    pair: &Candidate,
+) -> Option<(Value, Value, Vec<i64>, usize, FoldBody)> {
+    let ctx = &p.ctx;
+    let [axis] = pair.consumer.dimensions(ctx).try_into().ok()?;
+    let result = pair.consumer.get_operation().deref(ctx).get_result(0);
+    let term = reducer_input::<AddFOp>(ctx, result, 0., axis)?;
+    let sample = reducer_input::<AddFOp>(ctx, pair.producer, 0., axis)?;
+    let (shape, dtype) = tensor_parts(ctx, sample.get_type(ctx))?;
+    let axis = usize::try_from(axis).ok()?;
+    if dtype != ElementType::F32
+        || term.get_type(ctx) != sample.get_type(ctx)
+        || !exact_block_count(u64::try_from(*shape.get(axis)?).ok()?)
+    {
+        return None;
+    }
+    let input = VarRole::ElemInput(0);
+    let producer = VarRole::Producer(0, 0);
+    let source = extract_scalar_expr(
+        p,
+        term,
+        shape.len(),
+        &[
+            (sample, (0..shape.len()).collect(), input),
+            (
+                pair.producer,
+                (0..shape.len()).filter(|&i| i != axis).collect(),
+                producer,
+            ),
+        ],
+    )?;
+    let problem = pair_problem(sum_fold(CoreExpr::Role(input)), source);
+    let plan = solve(&problem).ok()?;
+    if plan.finish.len() != problem.outputs.len() {
+        return None;
+    }
+    Some((sample, result, shape, axis, FoldBody::compile(&plan, 1)?))
+}
+
+fn rewrite_sums(p: &mut LinalgIr, pair: &Candidate) -> Result<Option<ReduceOp>> {
+    let Some((sample, result, shape, axis, fold)) = import_sums(p, pair) else {
+        return Ok(None);
+    };
+    let first = pair.producer.defining_op().expect("matched sum");
+    let old: FxHashSet<_> = p.block.deref(&p.ctx).iter(&p.ctx).collect();
+    let (reduction, outputs) = fold.emit(p, &[sample], &shape, axis)?;
+    let inserted: Vec<_> = p
+        .block
+        .deref(&p.ctx)
+        .iter(&p.ctx)
+        .filter(|op| !old.contains(op))
+        .collect();
+    for op in inserted {
+        op.unlink(&p.ctx);
+        op.insert_before(&p.ctx, first);
+    }
+    // Replacing both results also handles shared epilogues. The tuple reducer
+    // cannot be reimported as a single-input sum on the next optimization pass.
+    pair.producer.replace_all_uses_with(&p.ctx, &outputs[0]);
+    result.replace_all_uses_with(&p.ctx, &outputs[1]);
+    Ok(Some(reduction))
 }
 
 /// A tensor SSA value bound to a solver role at these consumer coordinates.
@@ -1147,6 +1336,36 @@ pub(super) fn remove_dead(p: &mut LinalgIr) {
             Operation::erase(op, &mut p.ctx);
         }
     }
+}
+
+#[test]
+fn coupled_slots_read_the_same_pre_merge_snapshot() {
+    use CoreExpr::{Add, Lit, Mul, Role};
+    use VarRole::{ElemInput, Left, LeftCount, Right};
+    use burn_backend::TensorData;
+
+    // Record the sum and the sum of all unordered pairwise products. The
+    // cross-block contribution must use the old sum, before slot zero changes.
+    let add = |a: CoreExpr, b: CoreExpr| Add(a.into(), b.into());
+    let plan = FoldPlan {
+        singleton: vec![Role(ElemInput(0)), Lit(0, 0)],
+        merge: vec![
+            add(Role(Left(0)), Role(Right(0))),
+            add(
+                add(Role(Left(1)), Role(Right(1))),
+                Mul(Role(Left(0)).into(), Role(Right(0)).into()),
+            ),
+        ],
+        finish: vec![add(Role(Left(1)), Role(LeftCount))],
+    };
+    let shape = [2, 3];
+    let mut p = LinalgIr::new(&[&shape], &[2]).unwrap();
+    let inputs = p.inputs();
+    let fold = FoldBody::compile(&plan, 1).unwrap();
+    let (_, results) = fold.emit(&mut p, &inputs, &shape, 1).unwrap();
+    p.finish(results[0]).unwrap();
+    let input = TensorData::new(vec![1f32, 2., 3., 9., 0., -1.], [2, 3]);
+    assert_eq!(crate::lower::run_on_device(p, [input]), [14., -6.]);
 }
 
 #[cfg(test)]

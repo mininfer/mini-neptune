@@ -155,19 +155,19 @@ fn weighted_centering_indicators(dev: &Device) -> Output {
     out("u", u, [rows, 1]).expect_values(&expected, Tol::EXACT)
 }
 
-#[test]
-fn weighted_centering_indicators_dispatched_ir() {
+fn assert_dispatched_fold(case: &str, width: usize) -> usize {
     // The matrix worker installs the fuser in its own process; inspect the
     // actual compilation of the Burn function, including its source region.
     let worker = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "normalization::weighted_centering_indicators::parity",
+            &format!("normalization::{case}::parity"),
             "--nocapture",
         ])
         .env("MINI_NEPTUNE_MATRIX_WORKER", "neptune")
         .env_remove("MINI_NEPTUNE_TEST_VARIANT")
         .env("NEPTUNE_DUMP_IR", "1")
+        .env("NEPTUNE_TRACE_DISPATCH", "1")
         .env_remove("NEPTUNE_DUMP_DIR")
         .output()
         .unwrap();
@@ -190,7 +190,44 @@ fn weighted_centering_indicators_dispatched_ir() {
             .collect::<Vec<_>>()
     };
     assert_eq!(reducer_arities(raw), [1, 1], "{raw}");
-    assert_eq!(reducer_arities(optimized), [3], "{optimized}");
+    assert_eq!(reducer_arities(optimized), [width], "{optimized}");
+    let launches = optimized.matches("[neptune dispatch] ").count();
+    assert!(
+        launches > 0 && optimized.contains("[neptune dispatch] neptune_linalg_"),
+        "{optimized}"
+    );
+    launches
+}
+
+#[test]
+fn weighted_centering_indicators_dispatched_ir() {
+    assert_dispatched_fold("weighted_centering_indicators", 3);
+}
+
+#[mini_neptune_tests(route = One, tol = MOMENT_EXTREMES_TOL)]
+fn variance_large_offset_odd_extent(dev: &Device) -> Output {
+    // The offset dominates the variance in raw second-moment subtraction.
+    // Each row has 43 copies of each of the three offsets, or is constant.
+    let mut values = Vec::new();
+    for base in [65536f32, -65536.] {
+        values.extend([base - 32., base, base + 32.].repeat(43));
+    }
+    values.extend([65536f32; 129]);
+    let x = Tensor::<2>::from_data(TensorData::new(values, [3, 129]), dev);
+    let centered = x.clone() - x.mean_dim(1);
+    let v = centered.square().mean_dim(1);
+    let expected = 2. * 32. * 32. / 3.;
+    out("variance", v, [3, 1]).expect_values(&[expected, expected, 0.], MOMENT_EXTREMES_TOL)
+}
+
+#[test]
+fn variance_large_offset_odd_extent_dispatched_ir() {
+    // Sum, center, M2 and the common sample count share a single reducer.
+    assert_eq!(
+        assert_dispatched_fold("variance_large_offset_odd_extent", 4),
+        1
+    );
+    assert_eq!(assert_dispatched_fold("chan_empty_lane_large_mean", 4), 1);
 }
 
 #[mini_neptune_tests(tol = LAYERNORM_BACKWARD_TOL)]
