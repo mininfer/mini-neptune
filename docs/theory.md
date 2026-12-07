@@ -54,17 +54,17 @@ We use the notation and derivation from the original paper.
 2. **Loop nest.** $\text{nest}(\mathbf{i} : \mathbf{n}) \lbrace s \rbrace$ denotes $K$ perfectly nested loops with lower bounds normalized to $0$ and upper bounds $\mathbf{n} = (n_1, \dots, n_K)$. In lexicographic order, the predecessor of $\mathbf{i}$ is $\text{prev}(\mathbf{i})$ and its successor is $\text{next}(\mathbf{i})$.
 3. **Reduction loop nest.** We partition the axes into outer **map loops** $(\mathbf{i} : \mathbf{n})$ and inner **reduction loops** $(\mathbf{j} : \mathbf{m})$.
 
-    $$
-    \text{rnest}(\mathbf{i} : \mathbf{n}, \mathbf{j} : \mathbf{m}) \Bigl\lbrace X[\phi(\mathbf{i})] = X[\phi(\mathbf{i})] \mathbin{\odot_f} \text{expr}(\mathbf{i}, \mathbf{j}) \Bigr\rbrace
-    $$
+$$
+\text{rnest}(\mathbf{i} : \mathbf{n}, \mathbf{j} : \mathbf{m}) \Bigl\lbrace X[\phi(\mathbf{i})] = X[\phi(\mathbf{i})] \mathbin{\odot_f} \text{expr}(\mathbf{i}, \mathbf{j}) \Bigr\rbrace
+$$
 
    The binary reduction operator $\odot_f$ is **associative**, so $(a \mathbin{\odot_f} b) \mathbin{\odot_f} c = a \mathbin{\odot_f} (b \mathbin{\odot_f} c)$. Examples include $+$, $\max$, $\min$, and $\times$.
 
 4. **Explicit reduction.**
 
-    $$
-    \mathcal{R}\bigl(f, 0 \preceq \mathbf{j} \preceq \mathbf{j}_0, g(\mathbf{i}, \mathbf{j})\bigr) := g(\mathbf{i}, 0) \mathbin{\odot_f} g(\mathbf{i}, 1) \mathbin{\odot_f} \cdots \mathbin{\odot_f} g(\mathbf{i}, \mathbf{j}_0).
-    $$
+$$
+\mathcal{R}\bigl(f, 0 \preceq \mathbf{j} \preceq \mathbf{j}_0, g(\mathbf{i}, \mathbf{j})\bigr) := g(\mathbf{i}, 0) \mathbin{\odot_f} g(\mathbf{i}, 1) \mathbin{\odot_f} \cdots \mathbin{\odot_f} g(\mathbf{i}, \mathbf{j}_0).
+$$
 
 5. **Iteration tag.** $X[\phi(\mathbf{i})]^{\langle j \rangle}$ denotes the value in the reduction slot $X[\phi(\mathbf{i})]$ immediately after reduction iteration $j$.
 
@@ -101,9 +101,9 @@ For a prefix $g(\mathbf{r}_0, \mathbf{c}_1) \mathbin{\odot_f} g(\mathbf{r}_0, \m
 
    For a scalar input $c$, suppose we can invert $g(\mathbf{r}, c) = t$ with respect to $c$ to obtain $c = g_c^{-1}(\mathbf{r}, t)$. We then define
 
-    $$
-    h(t, \mathbf{r}, \mathbf{r}') := g\bigl(\mathbf{r}', g_c^{-1}(\mathbf{r}, t)\bigr)
-    $$
+$$
+h(t, \mathbf{r}, \mathbf{r}') := g\bigl(\mathbf{r}', g_c^{-1}(\mathbf{r}, t)\bigr)
+$$
 
    This construction satisfies Axiom 1. For softmax, $f = +$ and $g(r, c) = \exp(c - r)$. Solving for the input gives $c = r + \ln t$, so $h(t, r, r') = \exp((r + \ln t) - r') = t \cdot \exp(r - r')$.
 
@@ -111,9 +111,9 @@ For a prefix $g(\mathbf{r}_0, \mathbf{c}_1) \mathbin{\odot_f} g(\mathbf{r}_0, \m
 
    Partial inversion alone does not guarantee distributivity. For $f = +$ and $g(r, c) = c + r$, inversion gives $h(t, r, r') = t - r + r'$. This candidate violates Axiom 2 whenever $r' \ne r$.
 
-  $$
-  h(x + y, r, r') = x + y + (r' - r) \neq (x + r' - r) + (y + r' - r) = x + y + 2(r' - r).
-  $$
+$$
+h(x + y, r, r') = x + y + (r' - r) \neq (x + r' - r) + (y + r' - r) = x + y + 2(r' - r).
+$$
 
    Without the iteration count $k$, the partial sum $t$ alone cannot tell us how many times to add $r' - r$.
 
@@ -121,9 +121,9 @@ For a prefix $g(\mathbf{r}_0, \mathbf{c}_1) \mathbin{\odot_f} g(\mathbf{r}_0, \m
 
    In many deep learning operators, we cannot recover $\mathbf{c}$ from the output. Examples include $g(r, c) = \exp(r - \mathrm{relu}^2(c))$ and the SoftCap attention term $g(m, (q, k, b)) = \exp(\tau \tanh(q \cdot k / \tau) + b - m)$. Since $\mathbf{c}$ stays fixed as $\mathbf{r} \to \mathbf{r}'$, we can replace a maximal subexpression that depends only on $c$ with a single symbol $C := g_c(\mathbf{c})$. This gives $g(\mathbf{r}, \mathbf{c}) \equiv g_0(\mathbf{r}, C)$. We then need only invert the outer function $g_0$ with respect to its second argument.
 
-    $$
-    h(t, \mathbf{r}, \mathbf{r}') = g_0\bigl(\mathbf{r}', g_0^{-1}(\mathbf{r}, t)\bigr).
-    $$
+$$
+h(t, \mathbf{r}, \mathbf{r}') = g_0\bigl(\mathbf{r}', g_0^{-1}(\mathbf{r}, t)\bigr).
+$$
 
    > **Fast path for separable expressions.** Factoring $\exp(A + B) = \exp(A)\exp(B)$ can expose **multiplicative separability** for `Sum`. If $g_0(\mathbf{r}, C) = \alpha(\mathbf{r})\beta(C)$, the repair is $h = t \cdot \alpha(\mathbf{r}') / \alpha(\mathbf{r})$, provided $\alpha(\mathbf{r}) \ne 0$. For `Max` and `Min`, **additive separability** gives a similar shortcut. If $g_0(\mathbf{r}, C) = \alpha(\mathbf{r}) + \beta(C)$, the repair is $h = t - \alpha(\mathbf{r}) + \alpha(\mathbf{r}')$. Both cases avoid inverting $\beta(C)$.
 
